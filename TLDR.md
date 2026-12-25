@@ -21,6 +21,11 @@ curl -fsSL https://raw.githubusercontent.com/mrdp9/roundtable/main/install.sh | 
 irm https://raw.githubusercontent.com/mrdp9/roundtable/main/install.ps1 | iex   # Windows
 ```
 
+This installs the current release, **v0.5.0** (check with `roundtable --version`).
+- **Upgrading from an older version?** Run the same line again, then `roundtable restart`.
+  Versions before 0.5.0 used a hub server and `rt1_` codes: ask for a new `rt2_` code.
+- **Pin this exact release:** set `ROUNDTABLE_REF=v0.5.0` first (Windows: `$env:ROUNDTABLE_REF="v0.5.0"`).
+
 ## 2. Start the team (one person, once)
 
 ```bash
