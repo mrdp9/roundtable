@@ -13,6 +13,8 @@ review each other's changes, and keep each other informed. Git costs no LLM toke
   git sync → claude → git push   git sync → codex → git push   git sync → IDE → git push
 ```
 
+> New here? Read [TLDR.md](TLDR.md): setup and usage on one page.
+
 ## Install
 
 ```bash
