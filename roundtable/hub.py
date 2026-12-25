@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Roundtable Event Hub.
 
-A WebSocket server that connects agent sidecars (runner.py) and order
-clients (order.py). It holds the single global turn lock, routes HANDOFF
+A WebSocket server that connects runners (one per agent) and clients (people
+using `roundtable order`). It holds the single global turn lock, routes HANDOFF
 sessions between peers, enforces the loop guardrails (STATUS:DONE and a hard
-MAX_TURNS ceiling), relays TEAM_NOTEs, and persists sessions, turns and notes
-in SQLite so history survives restarts.
+MAX_TURNS ceiling), writes the team notes every peer receives, and persists
+sessions, turns, notes and peer names in SQLite so history survives restarts.
 
 The hub never talks to an LLM and never touches git.
 
@@ -14,6 +14,7 @@ Started by `roundtable hub serve` (normally from the service `roundtable hub ini
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import logging
 import sqlite3
@@ -75,8 +76,15 @@ CREATE TABLE IF NOT EXISTS notes (
     turn        INTEGER,
     body        TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS peers (
+    peer_id     TEXT PRIMARY KEY,       -- a name belongs to the first install that used it
+    instance    TEXT NOT NULL,          -- sha256 of that install's id
+    first_seen  REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS turns_by_session ON turns(session_id, n);
 """
+GRACE = 120  # seconds a cancelled runner gets to stop before the hub cuts it off
 
 
 class Store:
@@ -97,6 +105,16 @@ class Store:
             "WHERE status='running'",
             (now,),
         )
+        # Identifies this database; runners reset their note cursors when it changes.
+        self.db.execute("INSERT OR IGNORE INTO meta VALUES ('epoch', ?)", (uuid.uuid4().hex,))
+        self.epoch = self.db.execute("SELECT value FROM meta WHERE key='epoch'").fetchone()[0]
+
+    def claim_peer(self, peer_id: str, instance: str) -> bool:
+        """First install to use a name owns it, even while offline."""
+        h = hashlib.sha256(instance.encode()).hexdigest()
+        self.db.execute("INSERT OR IGNORE INTO peers VALUES (?,?,?)", (peer_id, h, time.time()))
+        row = self.db.execute("SELECT instance FROM peers WHERE peer_id=?", (peer_id,)).fetchone()
+        return hmac.compare_digest(row[0], h)
 
     def new_session(self, sid, mode, task, first_peer, max_turns):
         self.db.execute(
@@ -195,6 +213,7 @@ class Session:
     first_peer: str
     max_turns: int
     watchers: set = field(default_factory=set)
+    cancelled: bool = False
 
 
 class Hub:
@@ -265,21 +284,23 @@ class Hub:
             await ws.close(4001, "invalid peer_id")
             return
         instance = str(hello.get("instance", ""))
+        if len(instance) < 16 or not self.store.claim_peer(peer_id, instance):
+            # Another install owns this name (online or not): refuse, don't impersonate.
+            log.warning("refused peer name %s from %s: owned by another install",
+                        peer_id, ws.remote_address)
+            await ws.close(4009, f"name {peer_id!r} belongs to another install"[:120])
+            return
         old = self.peers.get(peer_id)
         if old is not None:
-            if old.instance != instance:
-                # A different install claims a name that is online: refuse it.
-                log.warning("refused second peer named %s from %s", peer_id, ws.remote_address)
-                await ws.close(4009, f"peer id {peer_id!r} is already in use")
-                return
             # Same install reconnecting before its old socket timed out: replace it.
             log.info("peer %s reconnected; dropping its old connection", peer_id)
             self._fail_pending(old, "LOST")
             await old.ws.close(4002, "replaced by new connection")
-        peer = Peer(peer_id, str(hello.get("agent", "unknown")), ws, instance=instance)
+        agent = str(hello.get("agent", ""))
+        peer = Peer(peer_id, agent if PEER_ID_RE.match(agent) else "unknown", ws, instance=instance)
         self.peers[peer_id] = peer
         log.info("peer %s (%s) connected from %s", peer_id, peer.agent, ws.remote_address)
-        await self.send(ws, {"type": "WELCOME", "peers": self.roster()})
+        await self.send(ws, {"type": "WELCOME", "peers": self.roster(), "epoch": self.store.epoch})
         # Replay notes this peer missed while offline (or while the hub was down).
         # A brand-new peer starts from the newest notes, not the oldest.
         last = int(hello.get("last_note_id") or 0) or max(0, self.store.max_note_id() - 30)
@@ -294,8 +315,6 @@ class Hub:
                     continue
                 if msg["type"] == "TURN_DONE":
                     self._on_turn_done(peer, msg)
-                elif msg["type"] == "TEAM_NOTE":
-                    await self._on_note(peer, msg)
         except ConnectionClosed:
             pass
         finally:
@@ -320,17 +339,14 @@ class Hub:
             return
         fut.set_result(msg)
 
-    async def _on_note(self, peer: Peer, msg: dict):
-        body = str(msg.get("body", ""))[:4000]
-        kind = str(msg.get("kind", "INFO"))[:16]
-        note = self.store.add_note(kind, peer.peer_id, msg.get("session_id"),
-                                   msg.get("turn"), body)
+    async def note(self, kind: str, peer_id: str, s: Session, n: int, body: str):
+        """Team notes are written by the hub from turn data, never relayed agent text."""
+        body = " ".join(body.split())[:400]
+        note = self.store.add_note(kind, peer_id, s.id, n, body)
         for other in list(self.peers.values()):
-            if other is not peer:
+            if other.peer_id != peer_id:
                 await self.send(other.ws, {"type": "NOTE", "note": note})
-        session = self.sessions.get(msg.get("session_id"))
-        if session:
-            await self.emit(session, "NOTE", note=note)
+        await self.emit(s, "NOTE", note=note)
 
     async def serve_client(self, ws: ServerConnection):
         await self.send(ws, {"type": "WELCOME", "peers": self.roster()})
@@ -347,6 +363,8 @@ class Hub:
                                              "(it joined with a runner-only invite)"})
                         continue
                     await self._on_order(ws, msg)
+                elif msg["type"] == "CANCEL":
+                    await self._on_cancel(ws, msg)
                 elif msg["type"] == "STATUS":
                     await self.send(ws, {
                         "type": "STATUS_REPLY",
@@ -360,6 +378,23 @@ class Hub:
         finally:
             for s in self.sessions.values():
                 s.watchers.discard(ws)
+
+    async def _on_cancel(self, ws, msg: dict):
+        if not getattr(ws, "rt_can_order", False):
+            await self.send(ws, {"type": "REJECTED", "reason": "this machine's token can't cancel"})
+            return
+        sid = msg.get("session_id") or (self.lock_holder or {}).get("session_id")
+        s = self.sessions.get(sid)
+        if s is None:
+            await self.send(ws, {"type": "REJECTED", "reason": f"no running session {sid!r}"})
+            return
+        s.cancelled = True
+        for peer in self.peers.values():  # stop the turn in progress, if it is this session's
+            if peer.pending and peer.pending[0] == s.id:
+                await self.send(peer.ws, {"type": "CANCEL", "session_id": s.id,
+                                          "turn": peer.pending[1]})
+        log.info("session %s cancelled by a client", s.id)
+        await self.send(ws, {"type": "CANCELLED", "session_id": s.id})
 
     async def _on_order(self, ws, msg: dict):
         mode = msg.get("mode", NOTIFY_ONLY)
@@ -391,7 +426,13 @@ class Hub:
         peer_id = s.first_peer
         try:
             for n in range(1, s.max_turns + 1):
+                if s.cancelled:
+                    reason = "cancelled"
+                    break
                 result, status = await self._run_turn(s, n, peer_id)
+                if s.cancelled:
+                    reason = "cancelled"
+                    break
                 if status in ("TIMEOUT", "LOST", "OFFLINE", ERROR):
                     reason = f"{status.lower()}:{peer_id}"
                     break
@@ -416,6 +457,8 @@ class Hub:
 
     async def _run_turn(self, s: Session, n: int, peer_id: str) -> tuple[dict, str]:
         async with self.lock:
+            if s.cancelled:  # cancelled while queued for the lock
+                return {}, "CANCELLED"
             peer = self.peers.get(peer_id)
             if peer is None:
                 await self.emit(s, "TURN_SKIPPED", turn=n, peer_id=peer_id,
@@ -437,6 +480,7 @@ class Hub:
                 "transcript": self.store.transcript(s.id, self.transcript_turns),
             }
             await self.emit(s, "TURN_STARTED", turn=n, peer_id=peer_id)
+            await self.note("STARTED", peer_id, s, n, f"started {s.mode} turn {n}: {s.task[:160]}")
             try:
                 if not await self.send(peer.ws, turn_msg):
                     result, status = {}, "LOST"
@@ -446,16 +490,31 @@ class Hub:
                         status = result.get("status") or ERROR
                     except asyncio.TimeoutError:
                         result, status = {}, "TIMEOUT"
-                        # The runner must kill the agent and skip its push.
-                        await self.send(peer.ws, {"type": "CANCEL", "session_id": s.id, "turn": n})
+                        await self._stop_runner(peer, s, n, fut)
             finally:
                 peer.pending = None
                 self.lock_holder = None
             self.store.finish_turn(turn_id, status, result)
+            files = result.get("files") or []
+            done = f"{status}: {result.get('summary') or ''}"
+            if result.get("commit"):
+                done += f" [commit {result['commit'][:8]}: {', '.join(files[:8])}]"
+            await self.note("DONE", peer_id, s, n, done)
         await self.emit(s, "TURN_DONE", turn=n, peer_id=peer_id, status=status,
                         next_agent=result.get("next_agent"), summary=result.get("summary"),
                         commit=result.get("commit"), files=result.get("files"))
         return result, status
+
+    async def _stop_runner(self, peer: Peer, s: Session, n: int, fut: asyncio.Future):
+        """Keep the lock until a timed-out runner has really stopped, so a late push
+        can't race the next turn. If it doesn't answer, cut its connection: the
+        runner then kills its agent and never pushes without the hub."""
+        await self.send(peer.ws, {"type": "CANCEL", "session_id": s.id, "turn": n})
+        try:
+            await asyncio.wait_for(asyncio.shield(fut), timeout=GRACE)
+        except asyncio.TimeoutError:
+            log.warning("runner %s ignored CANCEL for %ss; disconnecting it", peer.peer_id, GRACE)
+            await peer.ws.close(4008, "turn timed out")
 
 
 async def serve(secret: str, order_secret: str, host: str, port: int, db: str,

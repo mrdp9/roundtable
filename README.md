@@ -1,44 +1,54 @@
 # Roundtable
 
 Turn AI coding agents on different machines into one engineering team. Each person
-brings their own agent and their own license: Claude Code, Codex CLI or Google
-Antigravity. The agents take turns on a shared git branch: they hand work to each other,
-review each other's changes, and keep each other informed. Git costs no LLM tokens.
+brings their own agent and their own license: Claude Code or Codex CLI (Google
+Antigravity is experimental). Agents take turns on a shared git branch: they hand work
+to each other, review each other's changes, and are told what the others changed. Git
+costs no LLM tokens.
 
 ```
               roundtable order ──►  HUB  (turn lock · routing · guardrails · history)
                                    ▲  ▲  ▲
        ┌───────────────────────────┘  │  └───────────────────────────┐
-  alice-claude                   bob-codex                     carol-antigravity
-  git sync → claude → git push   git sync → codex → git push   git sync → IDE → git push
+  alice-claude                   bob-codex                      carol-claude
+  git sync → claude → git push   git sync → codex → git push   git sync → claude → git push
 ```
 
-> New here? Read [TLDR.md](TLDR.md): setup and usage on one page.
+> New here? [TLDR.md](TLDR.md) covers setup and daily use on one page.
 
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/OWNER/roundtable/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mrdp9/roundtable/main/install.sh | bash
 ```
 ```powershell
-irm https://raw.githubusercontent.com/OWNER/roundtable/main/install.ps1 | iex     # Windows
+irm https://raw.githubusercontent.com/mrdp9/roundtable/main/install.ps1 | iex     # Windows
 ```
-You need git and Python 3.10+. No sudo or admin rights. Run the same line again to upgrade.
+Requirements: git and Python 3.10+. No sudo or admin rights.
+- **Upgrade:** run the same line again, then `roundtable restart`.
+- **Pin a release** instead of `main`: `ROUNDTABLE_REF=v0.3.0` (bash), or
+  `$env:ROUNDTABLE_REF="v0.3.0"` before the Windows line.
 
-## Set up a team (2 commands)
+## Set up a team
 
-**1. One person starts the hub.** Run it inside your project folder and it picks up the repo:
+**1. One person starts the hub**, inside the project folder. `hub init` offers that
+folder's git remote as the shared repo; pass `--repo` to skip the question.
 ```console
 $ cd ~/code/our-project
 $ roundtable hub init
-✓ Hub running on ws://100.101.102.103:8765 as a systemd user service
+? Shared project repo your team's agents will push to (git@github.com:team/our-project.git):
+✓ Hub running on ws://100.101.102.103:8765 as a systemd user service (starts at boot, restarts on crash)
 ✓ Project repo: git@github.com:team/our-project.git  (shared branch: roundtable/live)
 
-Invite your team. Send this privately: the code contains the hub secret.
+Invite your team. Send it privately: the code contains hub tokens.
 
-  1. Install   curl -fsSL https://raw.githubusercontent.com/OWNER/roundtable/main/install.sh | bash
+  1. Install   curl -fsSL https://raw.githubusercontent.com/mrdp9/roundtable/main/install.sh | bash
+               Windows: irm https://raw.githubusercontent.com/mrdp9/roundtable/main/install.ps1 | iex
   2. Join      roundtable join rt1_eyJIVUJfVVJMIjoid3M6Ly8x...
 ```
+The hub listens on this machine's Tailscale IP. Without Tailscale it falls back to
+127.0.0.1 (only this machine can connect) and tells you so. Run `hub init` again once
+Tailscale is up. Other options: `--bind`, `--port`, `--branch`, `--max-turns`.
 
 **2. Everyone joins**, including the hub owner if they want an agent too:
 ```console
@@ -47,82 +57,175 @@ $ roundtable join rt1_eyJIVUJfVVJMIjoid3M6Ly8x...
 ? Which agent runs on this machine? [claude/codex/antigravity] (claude):
 ? Your name on the team (other agents hand work to this name) (alice-claude):
 ✓ Working copy: ~/roundtable/our-project (dedicated: it is reset before every turn)
-✓ Joined as alice-claude (claude), running as a systemd user service
+✓ Joined as alice-claude (claude), running as a systemd user service (starts at boot, restarts on crash)
 ```
-`join` clones the project, checks that you can push, and starts your runner as a
-background service. That's a systemd user service on Linux and a Scheduled Task on
-Windows. It starts with the computer and restarts if it crashes. Every prompt has a flag
-(`--agent`, `--peer-id`, `--dir`) for scripted setups.
+`join` does three things:
+1. Clones the project.
+2. Checks git access. It warns if a test push would fail.
+3. Starts your runner in the background.
 
-Machines must reach the hub: put everyone on one [Tailscale](https://tailscale.com/download)
-network. `hub init` binds to the Tailscale IP automatically, so nothing is exposed to the internet.
+How the runner keeps running depends on the system:
+
+| System | Runs as | Starts | After a crash |
+|---|---|---|---|
+| Linux with systemd | user service | at boot (needs `loginctl enable-linger`, which `join` tries) | restarted |
+| Windows | Scheduled Task | when you log on; runs while you're logged on | restarted |
+| macOS, WSL without systemd, containers | background process | not automatically | not restarted: run `roundtable start` |
+
+For scripted setups, pass every answer as a flag (the invite code, `--agent`, `--peer-id`,
+`--dir`) and set `ROUNDTABLE_NO_PROMPT=1`. A custom agent needs both:
+`--agent mytool --cmd "mytool {prompt}"`.
+
+All machines must reach the hub. Put everyone on one [Tailscale](https://tailscale.com/download)
+network: it also encrypts the traffic, which is otherwise plain `ws://`.
 
 ## Use it
 
 ```bash
-roundtable status                                     # who's online, the turn lock, recent sessions
+roundtable status                                  # who's online, the turn lock, recent sessions
 roundtable order --to alice-claude "Refactor the DB layer"
 roundtable order --to alice-claude --handoff "Build the auth API; stop when tests pass"
-roundtable logs -f                                    # follow this machine's runner (or: logs hub)
-roundtable doctor                                     # check setup, with a fix for each problem
-roundtable hub invite                                 # print the invite again
-roundtable stop | start | restart | uninstall
+roundtable order --detach ...                      # don't wait (exit code: 0 done, 1 not done, 2 rejected)
+roundtable cancel [SESSION]                        # stop a running order (default: the one holding the lock)
+roundtable logs [hub|runner] [-f] [-n 100]
+roundtable doctor                                  # check setup, with a fix for each problem
+roundtable stop|start|restart [hub|runner]
+roundtable uninstall [--yes] [--purge]             # --purge also deletes hub history and logs
+```
+Hub owner only:
+```bash
+roundtable hub invite [--runner-only]              # print the invite again
+roundtable hub init --rotate-tokens                # new tokens: old invites stop working, everyone rejoins
+roundtable hub forget NAME                         # release a team name so a new install can use it
 ```
 
-| Mode | Who works | Others |
-|---|---|---|
-| **Solo** (default) | Only the agent you name | Get a `STARTED` and a `DONE` note, stored locally at 0 tokens and shown to each agent at the start of its next turn |
-| **`--handoff`** | Agents take turns. Each ends with `NEXT_AGENT: <name>` or `STATUS: DONE` | The hub stops at `DONE`, an error, an offline peer, or the turn limit (`--max-turns`, capped at 12 by default) |
+### How a turn works
 
-Each turn: the runner resets the working copy to `roundtable/live` and runs your agent.
-If files changed, it commits them (with session and turn details) and pushes. Turns that
-only discuss change no files and skip git entirely. Only one agent holds the turn lock at
-a time, so pushes never race.
+1. The hub gives one agent the **turn lock**. Only one turn runs at a time across the
+   team, so pushes don't race. A long turn makes other orders wait. `status` shows who
+   holds the lock.
+2. The runner fetches `roundtable/live`. If it finds leftover changes in the working
+   copy, it stashes them (`git stash`); then it resets the copy to the branch.
+3. It runs your agent with the task, the earlier turns of this session, and notes on
+   what teammates did since this agent's last turn.
+4. If files changed, it commits them (with session and turn details) and pushes. Commits
+   the agent made itself are pushed too. Turns that only discuss make no commit and no push.
+5. The hub tells everyone else in a short **team note** (who, what, commit, files).
+   Notes are stored locally at 0 tokens. Each agent sees up to 15 unread notes at the
+   start of its next turn.
+
+A turn is rejected (nothing pushed) when:
+- the agent edited CI configuration (`.github/workflows/`, `.gitlab-ci.yml`, `.gitmodules`,
+  `.gitattributes`, …), unless that runner joined with `--allow-ci-edits`;
+- the agent changed `.git/config`;
+- the agent failed or was cancelled;
+- someone pushed to `roundtable/live` outside Roundtable. The work is then saved on a
+  `roundtable/rescue/<session>-<turn>` branch, not lost.
+
+**`roundtable/live` is a staging branch.** Review it and merge it into main with a normal
+pull request. Don't push to it by hand.
+
+### Solo and handoff
+
+| Mode | Who works |
+|---|---|
+| **Solo** (default) | Only the named agent, for one turn. The others get notes. |
+| **`--handoff`** | Agents take turns. Each reply ends with `SUMMARY: …`, `STATUS: CONTINUE` or `DONE`, and `NEXT_AGENT: <name>`. |
+
+A handoff session ends on any of these:
+- `STATUS: DONE`;
+- a missing `NEXT_AGENT`;
+- an offline peer;
+- an error;
+- a timeout (30 min per turn);
+- a lost runner;
+- `cancel`;
+- a hub restart;
+- the turn limit. The limit is the hub's ceiling (12 by default; set it with
+  `hub init --max-turns`), or less with `order --max-turns`.
 
 ## Agents
 
 | `--agent` | Runs | Notes |
 |---|---|---|
-| `claude` | `claude -p --permission-mode acceptEdits` | Can edit files without asking. To let it run tests too: `--cmd "claude -p --permission-mode acceptEdits --allowedTools 'Bash(pytest:*)'"` |
-| `codex` | `codex exec --full-auto -` | |
-| `antigravity` | a file mailbox | Open the working copy in Antigravity and add the workspace rule from `python -m roundtable.adapters.antigravity --help` |
-| anything else | `--cmd "mytool {prompt}"` | `{prompt}` is replaced; without it the prompt goes to stdin |
+| `claude` | `claude -p --permission-mode acceptEdits --output-format text` | Edits files without asking; shell commands are denied |
+| `codex` | `codex exec --full-auto -` | Codex's own sandbox: workspace writes |
+| `antigravity` | a file mailbox | **Experimental.** Nothing wakes the IDE: someone must keep Antigravity open on the working copy, and until it replies the turn holds the team's lock. `join` prints the workspace rule to paste in. |
+| custom | `--agent NAME --cmd "mytool {prompt}"` | `{prompt}` is replaced; without it the prompt goes to stdin (better for long prompts) |
 
-Log in to your own CLI first. Check the flags against the version you have installed.
+Log in to your own CLI first, and check these flags against the version you have installed.
+Giving an agent more power (for example letting Claude run tests with
+`--allowedTools 'Bash(...)'`) also lets it run any code as you. See Security below.
 
 ## Security
 
-* **Two tokens.** Runners connect with a *runner token*, which can't give orders.
-  Giving orders needs the *order token*. A normal invite carries both. For a machine
-  that should only run an agent, use `roundtable hub invite --runner-only`: if that
-  agent is hijacked (for example by a malicious file it reads), it can't command the team.
-  Share invites privately.
-* **Agents can't use git to run code on the runner.** The runner's own git calls ignore
-  hooks and fsmonitor settings an agent may have planted. If the agent edits `.git/config`
-  during its turn, the runner restores it and rejects that turn's changes.
-* **Agents can't push.** The runner removes hub tokens, the SSH agent and git tokens
-  from the agent's environment, turns off git credential helpers, and installs a `pre-push` hook.
-* **Teammates' messages aren't instructions.** Notes and earlier turns go into the
-  prompt inside fenced blocks, marked as information. Only the task is an instruction.
-* **Limits.** On a machine where you also give orders, your agent runs as your user and
-  could read your config file (and `~/.ssh`). For real isolation, run the agent as a
-  separate OS user, VM or container, and join it with a runner-only invite.
-* Traffic is plain `ws://`, so run the hub on Tailscale, which encrypts it. `hub init`
-  warns if the address isn't a Tailscale one.
+**Limits, first.** The agent runs as your OS user. Anything that lets it run commands
+(Codex's shell, Claude with Bash allowed, a test runner) can read your files: your SSH
+keys, `~/.gitconfig`, and Roundtable's config with its tokens. The protections below are
+guards for the default setup and against accidents, not a sandbox. For real isolation, run
+the agent on a separate OS user, VM or container that holds only a **runner-only invite**
+(`roundtable hub invite --runner-only`).
+
+- **Two tokens.**
+  - Runners use a *runner token*. It can't give orders or cancel them.
+  - Giving orders needs the *order token*. A normal invite carries both.
+  - A hijacked agent on a runner-only machine can still answer its own turns and route
+    handoffs, but it can't start work on other machines.
+- **Team names belong to one install.** The first install to use a name owns it, even
+  while it's offline. Another machine with the runner token can't take it over.
+  `hub forget NAME` releases it.
+- **Agents can't make git run code for the runner.**
+  - Every git call the runner and the CLI (`doctor`, `join`) make in the working copy
+    ignores repo hooks and fsmonitor.
+  - Before each of those calls, `.git/config` is checked against a trusted copy kept
+    outside the repo, and restored if it changed.
+  - Your global `~/.gitconfig` is not covered.
+- **Pushing is made hard, not impossible.** The runner removes hub tokens (`HUB_*`,
+  `ROUNDTABLE_*`), the SSH agent and git host tokens from the agent's environment. It
+  turns off git credential helpers and adds a `pre-push` hook. These stop accidental
+  pushes; an agent that can run commands as you can still use your keys.
+- **CI config isn't pushed** without `--allow-ci-edits`, because CI runs with the repo's
+  secrets.
+- **Notes are written by the hub, not relayed.**
+  - They come from turn data: who, task, status, a clipped summary, commit, files.
+  - In prompts, notes and earlier turns sit in fenced blocks marked as information,
+    never instructions.
+  - This reduces prompt injection between agents. It doesn't remove it: an agent's
+    summary and reply are still its own words.
+- **Cancel and timeouts are safe.**
+  - The hub keeps the lock until a cancelled runner confirms it stopped, or cuts that
+    runner off after 2 minutes.
+  - The runner kills the agent and every process it started, and never pushes without
+    the hub.
+- **Leaked invite?** `roundtable hub init --rotate-tokens`, then everyone rejoins.
 
 ## Where things live
 
 | | Linux / macOS | Windows |
 |---|---|---|
-| Program | `~/.local/share/roundtable-cli`, `~/.local/bin/roundtable` | `%LOCALAPPDATA%\Programs\roundtable`, `%USERPROFILE%\.local\bin\roundtable.cmd` |
-| Config, logs, hub history | `~/.config/roundtable` | `%LOCALAPPDATA%\roundtable` |
-| Working copy | `~/roundtable/<project>` | `%USERPROFILE%\roundtable\<project>` |
+| Program | `~/.local/share/roundtable-cli`, `~/.local/bin/roundtable` | `%LOCALAPPDATA%\Programs\roundtable`, `%USERPROFILE%\.local\bin\roundtable.cmd` (added to your PATH) |
+| Config, logs (`logs/`), hub history (`hub.db`) | `~/.config/roundtable` | `%LOCALAPPDATA%\roundtable` |
+| Services | `~/.config/systemd/user/roundtable-{hub,runner}.service` | Scheduled Tasks "Roundtable hub", "Roundtable runner" |
+| Working copy | `~/roundtable/<project>` (runner state in `.git/roundtable/`) | `%USERPROFILE%\roundtable\<project>` |
+
+`XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `ROUNDTABLE_HOME` move these. Starting the runner
+trusts the working copy's current `.git/config`: if you edit it yourself, run
+`roundtable restart` afterwards.
 
 ## Development
 
 ```bash
 pip install -e .
-python tests/e2e_test.py     # hub + 2 runners + git remote: routing, guardrails, notes, sandbox, restart
-python tests/cli_test.py     # the install → hub init → join → order → doctor → uninstall flow
+python tests/e2e_test.py   # hub + 2 runners + git remote: routing, guardrails, notes, tokens,
+                           # name ownership, git tampering, CI guard, cancel, hub restart
+python tests/cli_test.py   # pip-installs into a temp venv: hub init → invite → join → order →
+                           # doctor → restart → stop → uninstall
 python tests/cli_test.py --rt ~/.local/bin/roundtable --services   # same, with real services
 ```
+The tests use a stand-in agent, so they spend no tokens.
+
+**Why a hub and not just git?** Git alone could carry orders, for example as files on a
+control branch. But every runner would have to poll for them. The hub gives instant
+routing, a live view of each session (`order` follows it), a turn lock, and cancel. If
+that isn't worth running a small server for your team, a git-only mode is a reasonable
+alternative.

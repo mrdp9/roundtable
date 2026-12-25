@@ -1,18 +1,19 @@
 # Install the `roundtable` CLI on Windows. No admin needed.
 #
-#   irm https://raw.githubusercontent.com/OWNER/roundtable/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/mrdp9/roundtable/main/install.ps1 | iex
 #
-# Run it again to upgrade. From a checkout, .\install.ps1 installs that checkout.
+# Run it again to upgrade. Pin a release: $env:ROUNDTABLE_REF="v0.3.0" (default: main).
+# From a checkout, .\install.ps1 installs that checkout.
 & {
     $ErrorActionPreference = 'Stop'
-    $Repo = if ($env:ROUNDTABLE_REPO) { $env:ROUNDTABLE_REPO } else { 'OWNER/roundtable' }
+    $Repo = if ($env:ROUNDTABLE_REPO) { $env:ROUNDTABLE_REPO } else { 'mrdp9/roundtable' }
     $Ref = if ($env:ROUNDTABLE_REF) { $env:ROUNDTABLE_REF } else { 'main' }
     $Prefix = Join-Path $env:LOCALAPPDATA 'Programs\roundtable'
     $Bin = Join-Path $env:USERPROFILE '.local\bin'
 
     if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot 'pyproject.toml'))) { $Src = $PSScriptRoot }
     elseif ($env:ROUNDTABLE_SRC) { $Src = $env:ROUNDTABLE_SRC }
-    else { $Src = "https://github.com/$Repo/archive/refs/heads/$Ref.zip" }
+    else { $Src = "https://github.com/$Repo/archive/$Ref.zip" }
 
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
         Write-Host 'x git is required: winget install Git.Git' -ForegroundColor Red; return
@@ -39,7 +40,7 @@
         if ($LASTEXITCODE -ne 0) { Write-Host 'x could not create a Python venv' -ForegroundColor Red; return }
     }
     Write-Host "> installing roundtable from $Src" -ForegroundColor Cyan
-    & $venvPy -m pip install -q --disable-pip-version-check --upgrade $Src
+    & $venvPy -m pip install -q --disable-pip-version-check --upgrade --force-reinstall $Src
     if ($LASTEXITCODE -ne 0) { Write-Host 'x pip install failed' -ForegroundColor Red; return }
 
     New-Item -ItemType Directory -Force $Bin | Out-Null
@@ -58,4 +59,5 @@
     Write-Host '  Start a team hub:   roundtable hub init'
     Write-Host '  Join a team:        roundtable join <invite code>'
     Write-Host '  Check this machine: roundtable doctor'
+    Write-Host '  Upgraded? Restart:  roundtable restart'
 }

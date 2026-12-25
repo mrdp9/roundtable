@@ -17,7 +17,8 @@ import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from roundtable import GITHUB_REPO, __version__, config, invite, service
+from roundtable import GITHUB_REPO, __version__, config, gitsafe, invite, service
+from roundtable.protocol import PEER_ID_RE
 
 # ------------------------------------------------------------------ output
 _TTY = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
@@ -78,9 +79,11 @@ def confirm(question: str, default=False) -> bool:
 
 # ----------------------------------------------------------------- helpers
 def git(*args, cwd=None) -> subprocess.CompletedProcess:
-    # ROUNDTABLE_RUNNER_PUSH lets our own push checks past the agent push guard hook.
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
-                          env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "ROUNDTABLE_RUNNER_PUSH": "1"})
+    if cwd is not None:
+        # An agent's working copy: never run hooks or config it may have planted.
+        return gitsafe.run(Path(cwd), *args, timeout=120)
+    return subprocess.run(["git", *args], capture_output=True, text=True, timeout=120,
+                          env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
 
 
 def tailscale_ip() -> str | None:
@@ -213,8 +216,9 @@ def cmd_hub_init(a):
         "max_turns": a.max_turns or hub.get("max_turns") or 12,
         "turn_timeout": hub.get("turn_timeout", 1800),
         "db": hub.get("db") or str(config.home() / "hub.db"),
-        "secret": hub.get("secret") or secrets.token_urlsafe(32),          # runners
-        "order_secret": hub.get("order_secret") or secrets.token_urlsafe(32),  # giving orders
+        # Runner token and order token. --rotate-tokens invalidates every invite.
+        "secret": (not a.rotate_tokens and hub.get("secret")) or secrets.token_urlsafe(32),
+        "order_secret": (not a.rotate_tokens and hub.get("order_secret")) or secrets.token_urlsafe(32),
     })
     try:
         invite.encode(f"ws://{bind}:{hub['port']}", hub["secret"], repo, hub["branch"])
@@ -222,7 +226,7 @@ def cmd_hub_init(a):
         fail(str(e))
     cfg["hub"] = hub
     url = f"ws://{bind}:{hub['port']}"
-    if not cfg.get("client") or a.force_client:
+    if not cfg.get("client") or a.force_client or a.rotate_tokens:
         cfg["client"] = {"hub_url": url, "secret": hub["order_secret"]}
     config.save(cfg)
 
@@ -305,7 +309,7 @@ def cmd_join(a):
     peer = a.peer_id or (mine if mine and agent == cfg["runner"].get("agent") else None) \
         or ask("Your name on the team (other agents hand work to this name)",
                default=default_peer_id(agent))
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$", peer):
+    if not PEER_ID_RE.match(peer):
         fail(f"invalid name '{peer}': use letters, digits, '.', '_' or '-' (max 32)")
     if peer in taken and peer != mine:
         fail(f"'{peer}' is already online on this hub. Pick another with --peer-id.")
@@ -327,7 +331,7 @@ def cmd_join(a):
 
     cfg["runner"] = {"hub_url": tok["HUB_URL"], "secret": tok["HUB_SECRET"],
                      "branch": tok["HUB_BRANCH"], "peer_id": peer, "agent": agent,
-                     "repo_dir": str(workdir), "cmd": a.cmd}
+                     "repo_dir": str(workdir), "cmd": a.cmd, "allow_ci": a.allow_ci_edits}
     # Runner-only invites carry no order token: this machine can watch but not command.
     cfg["client"] = {"hub_url": tok["HUB_URL"],
                      "secret": tok.get("ORDER_TOKEN") or tok["HUB_SECRET"]}
@@ -344,8 +348,9 @@ def cmd_join(a):
         fail(f"the runner did not come online. Log: {config.log_path('runner')}")
     ok(f"Joined as {_c('1', peer)} ({agent}), running as {service.describe(kind)}")
     if agent == "antigravity":
-        info(f"Open {workdir} in Antigravity and add the workspace rule shown in "
-             "`python -m roundtable.adapters.antigravity --help`.")
+        from roundtable.adapters import antigravity
+        info(f"Open {workdir} in Antigravity and add this to its workspace rules. Someone must "
+             "keep the IDE open: turns wait for it.\n" + antigravity.RULE)
     print()
     if tok.get("ORDER_TOKEN"):
         info(f"Try it:  roundtable order --to {peer} \"Summarize this repo in README_AGENT.md\"")
@@ -366,7 +371,8 @@ def cmd_runner_serve(a):
             hub_url=a.hub or os.environ.get("HUB_URL") or r.get("hub_url"),
             secret=os.environ.get("HUB_SECRET") or r.get("secret", ""),
             branch=a.branch or r.get("branch", "roundtable/live"),
-            cmd=a.cmd or r.get("cmd"), instance=cfg["instance"])
+            cmd=a.cmd or r.get("cmd"), instance=cfg["instance"],
+            allow_ci=bool(r.get("allow_ci")))
         run_async(runner.serve())
     except SystemExit as e:
         logging.getLogger("runner").error("stopped: %s", e)
@@ -415,6 +421,31 @@ def cmd_order(a):
         fail(f"order rejected: {e}", code=2)
     except OSError as e:
         fail(f"cannot reach the hub at {url}: {e}")
+
+
+def cmd_cancel(a):
+    from roundtable.client import HubError, cancel
+    url, secret = hub_creds(a, config.load())
+    try:
+        sid = run_async(cancel(url, secret, a.session))
+    except HubError as e:
+        fail(f"cancel refused: {e}")
+    except OSError as e:
+        fail(f"cannot reach the hub at {url}: {e}")
+    ok(f"session {sid} cancelled: its agent is stopped and nothing more is pushed")
+
+
+def cmd_hub_forget(a):
+    import sqlite3
+    hub = config.load().get("hub")
+    if not hub:
+        fail("there is no hub on this machine")
+    db = sqlite3.connect(hub["db"])
+    n = db.execute("DELETE FROM peers WHERE peer_id=?", (a.name,)).rowcount
+    db.commit()
+    if not n:
+        fail(f"no peer named {a.name!r}")
+    ok(f"released the name {a.name!r}: the next install that joins with it will own it")
 
 
 def configured_roles(cfg, role=None) -> list[str]:
@@ -552,12 +583,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--branch", help="shared branch (default roundtable/live)")
     p.add_argument("--max-turns", type=int, help="turn ceiling per HANDOFF session (default 12)")
     p.add_argument("--no-service", action="store_true", help="run as a plain background process")
+    p.add_argument("--rotate-tokens", action="store_true",
+                   help="make new tokens: every existing invite stops working; teammates rejoin")
     p.add_argument("--force-client", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_hub_init)
     p = hsub.add_parser("invite", help="print the invite for teammates again")
     p.add_argument("--runner-only", action="store_true",
                    help="invite for a machine that runs an agent but cannot give orders")
     p.set_defaults(func=cmd_hub_invite)
+    p = hsub.add_parser("forget", help="release a peer name so a new install can use it")
+    p.add_argument("name")
+    p.set_defaults(func=cmd_hub_forget)
     p = hsub.add_parser("serve", help="run the hub in the foreground (used by the service)")
     p.add_argument("--host"); p.add_argument("--port", type=int); p.add_argument("--db")
     p.add_argument("--max-turns", type=int); p.add_argument("--log-file")
@@ -569,6 +605,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--peer-id", help="your name on the team (default: <user>-<agent>)")
     p.add_argument("--cmd", help="custom agent command; {prompt} is replaced, else stdin")
     p.add_argument("--dir", help="where to clone the project (default ~/roundtable/<project>)")
+    p.add_argument("--allow-ci-edits", action="store_true",
+                   help="let the agent push CI config (.github/workflows etc.); off by default")
     p.add_argument("--no-service", action="store_true", help="run as a plain background process")
     p.set_defaults(func=cmd_join)
 
@@ -607,6 +645,11 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=text)
         p.add_argument("role", nargs="?", choices=service.ROLES)
         p.set_defaults(func=cmd_service)
+
+    p = sub.add_parser("cancel", help="stop a running order (default: the one holding the lock)")
+    p.add_argument("session", nargs="?", help="session id from `roundtable status`")
+    p.add_argument("--hub", help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_cancel)
 
     p = sub.add_parser("doctor", help="check this machine's setup and say how to fix problems")
     p.add_argument("--hub", help=argparse.SUPPRESS)

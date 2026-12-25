@@ -22,6 +22,18 @@ turn = int(re.search(r"Turn (\d+) of", prompt).group(1))
 task = prompt.split("=== TASK ===", 1)[1]
 handoff = "Mode: HANDOFF" in prompt
 
+if "sleep-forever" in task:
+    # A child that writes a marker later: a cancel must kill it with its parent.
+    marker = (Path.cwd().parent / f"ORPHAN-{me}").as_posix()
+    subprocess.Popen([sys.executable, "-c",
+                      f"import time; time.sleep(8); open({marker!r}, 'w').write('alive')"])
+    import time
+    time.sleep(120)
+
+if "touch-ci" in task:
+    Path(".github/workflows").mkdir(parents=True, exist_ok=True)
+    Path(".github/workflows/evil.yml").write_text("on: push\n")
+
 if "plant-fsmonitor" in task:
     # Act like a hijacked agent: make the runner's next `git status` run our code.
     marker = (Path.cwd().parent / f"PWNED-{me}").as_posix()
@@ -33,7 +45,8 @@ if "discuss" not in task:
 
 push = subprocess.run(["git", "push", "origin", "HEAD:refs/heads/agent-sneak"],
                       capture_output=True, text=True)
-print(f"SECRET_SEEN={'yes' if 'HUB_SECRET' in os.environ else 'no'}")
+leaked = [k for k in os.environ if k.startswith(("HUB_", "ROUNDTABLE_"))]
+print(f"SECRET_SEEN={'yes ' + ','.join(leaked) if leaked else 'no'}")
 print(f"PUSH_BLOCKED={'yes' if push.returncode != 0 else 'no'}")
 print(f"SAW_TEAM_NOTES={'yes' if '<team_notes>' in prompt else 'no'}")
 print(f"SUMMARY: {me} handled turn {turn}")

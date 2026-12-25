@@ -9,12 +9,8 @@ that reply to stdout as if it were a CLI agent.
 .roundtable/ is listed in .git/info/exclude by the runner, so mailbox files are
 never committed.
 
-One-time setup in Antigravity (put it in the workspace rules / agent instructions):
-
-    When .roundtable/inbox/TURN.md appears, it is a turn from the roundtable.
-    Do the work it describes in this workspace, then write your final reply,
-    ending with the SUMMARY/STATUS/NEXT_AGENT lines it asks for, to
-    .roundtable/outbox/REPLY.md. Do not run git commit or git push.
+Experimental: nothing wakes the IDE, so someone must keep Antigravity open and
+watching; until it replies, the turn holds the team's lock.
 
 Antigravity runs under your own Google login, exactly as when you use it by hand.
 """
@@ -24,6 +20,13 @@ import argparse
 import sys
 import time
 from pathlib import Path
+
+# Paste into Antigravity's workspace rules (`roundtable join` prints it).
+RULE = """\
+When .roundtable/inbox/TURN.md appears, it is a turn from the roundtable.
+Do the work it describes in this workspace, then write your final reply,
+ending with the SUMMARY/STATUS/NEXT_AGENT lines it asks for, to
+.roundtable/outbox/REPLY.md. Do not run git commit or git push."""
 
 
 def main():

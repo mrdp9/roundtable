@@ -99,9 +99,15 @@ def main():
         assert log.startswith(peer), log
         print("ok  order ran on the agent and its commit reached the shared branch\n")
 
+        # An agent plants a hook in its working copy; doctor's git checks must not run it.
+        marker = (tmp / "HOOK-RAN").as_posix()
+        hook = tmp / "work" / ".git" / "hooks" / "pre-push"
+        hook.write_text(f"#!/bin/sh\necho ran > '{marker}'\n", newline="\n")
+        hook.chmod(0o755)
         _, out = sh([*rt, "doctor"])
         assert "all good" in out
-        print("ok  doctor reports all good\n")
+        assert not (tmp / "HOOK-RAN").exists(), "doctor ran an agent-planted git hook"
+        print("ok  doctor reports all good and did not run a planted git hook\n")
 
         sh([*rt, "restart"])
         deadline = time.time() + 30

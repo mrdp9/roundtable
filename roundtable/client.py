@@ -95,3 +95,15 @@ async def send_order(hub_url: str, secret: str, to: str, task: str, handoff: boo
             if msg["event"] == "SESSION_END":
                 return 0 if msg["reason"] == "done" else 1
     return 1
+
+
+async def cancel(hub_url: str, secret: str, session_id: str | None) -> str:
+    async with _connect(hub_url, secret) as ws:
+        await _hello(ws)
+        await ws.send(encode({"type": "CANCEL", "session_id": session_id}))
+        while True:
+            msg = decode(await ws.recv())
+            if msg["type"] == "CANCELLED":
+                return msg["session_id"]
+            if msg["type"] == "REJECTED":
+                raise HubError(msg["reason"])

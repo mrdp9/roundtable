@@ -50,7 +50,7 @@ class Procs:
 
     def start(self, name, argv, log_dir):
         env = {**os.environ, "HUB_SECRET": SECRET, "HUB_ORDER_SECRET": ORDER,
-               "PYTHONUNBUFFERED": "1"}
+               "ROUNDTABLE_TOKEN": ORDER, "PYTHONUNBUFFERED": "1"}
         log = open(log_dir / f"{name}.log", "w", encoding="utf-8")
         p = subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT)
         self.items.append((name, p))
@@ -131,9 +131,9 @@ def main():
         # 1b. A second install claiming an online name is refused, and says why.
         imposter = runner("alpha", "beta", home="imposter")
         imposter.wait(timeout=30)
-        assert "already in use" in (tmp / "imposter.log").read_text(encoding="utf-8")
+        assert "belongs to another install" in (tmp / "imposter.log").read_text(encoding="utf-8")
         assert connected()
-        print("ok  duplicate peer name refused; the original alpha stayed online")
+        print("ok  another install can't take alpha's name; the original alpha stayed online")
 
         # 2. HANDOFF loop: alpha -> beta -> alpha, STATUS: DONE on turn 3.
         out = order(hub_url, "--to", "alpha", "--handoff", "build the thing").stdout
@@ -178,6 +178,28 @@ def main():
         assert not (tmp / "PWNED-beta").exists(), "runner executed agent-planted fsmonitor"
         assert "fsmonitor" not in (tmp / "beta" / ".git" / "config").read_text()
         print("ok  agent-planted git config was not executed, was reverted, and the turn was rejected")
+
+        # 6c. CI config is not pushed without --allow-ci-edits.
+        before = len(live_log())
+        out = order(hub_url, "--to", "alpha", "touch-ci please", check=False).stdout
+        assert "session ended: error:alpha" in out and "protected files" in out, out
+        assert len(live_log()) == before
+        print("ok  a turn that edits CI workflows is rejected and not pushed")
+
+        # 6d. Cancel stops the agent and everything it started.
+        subprocess.run([*RT, "order", "--hub", hub_url, "--detach", "--to", "beta", "sleep-forever"],
+                       env={**os.environ, "ROUNDTABLE_TOKEN": ORDER}, cwd=ROOT, check=True,
+                       capture_output=True)
+        wait_for(lambda: "held by beta" in order(hub_url, "--status").stdout, "beta to take the lock")
+        time.sleep(2)
+        p = subprocess.run([*RT, "cancel", "--hub", hub_url], env={**os.environ, "ROUNDTABLE_TOKEN": ORDER},
+                           cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+        assert p.returncode == 0, p.stderr
+        wait_for(lambda: "Turn lock: free" in order(hub_url, "--status").stdout, "lock release")
+        assert "cancelled" in order(hub_url, "--status").stdout
+        time.sleep(9)
+        assert not (tmp / "ORPHAN-beta").exists(), "agent's child process survived the cancel"
+        print("ok  cancel ended the session, freed the lock, and killed the agent's child process")
 
         # 7. Hub restart: history survives, runners reconnect, the note reaches alpha's prompt.
         procs.items[0][1].kill()

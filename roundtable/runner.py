@@ -5,10 +5,10 @@ On each TURN from the hub it:
   1. pre-turn : git fetch + reset --hard to <remote>/<branch> (stashing any stray edits)
   2. runs the local agent CLI (your own login / API key) with a scrubbed environment
   3. post-turn: if anything changed, git add/commit/push with turn metadata
-  4. reports STATUS / NEXT_AGENT / SUMMARY back to the hub, and a TEAM_NOTE to peers
+  4. reports STATUS / NEXT_AGENT / SUMMARY back to the hub, which tells the other peers
 
-Git costs zero LLM tokens: it is all subprocess calls here. Team notes from
-peers are written to local files only; they reach the agent's context the next
+Git costs zero LLM tokens: it is all subprocess calls here. Team notes from the
+hub are written to local files only; they reach the agent's context the next
 time this agent is actually given a turn.
 
 Started by `roundtable runner serve` (normally from the service `roundtable join` installs).
@@ -19,16 +19,19 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shlex
+import signal
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
+
+from roundtable import gitsafe
 
 from roundtable.protocol import (
     CONTINUE,
@@ -51,14 +54,19 @@ AGENT_PRESETS = {
     "antigravity": [sys.executable, "-m", "roundtable.adapters.antigravity"],
 }
 
-# Never handed to the agent process.
+# Never handed to the agent process (plus anything starting with HUB_ or ROUNDTABLE_).
 SECRET_ENV = {
-    "HUB_SECRET", "HUB_HOST", "HUB_URL", "HUB_BIND",
     "SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS", "GIT_ASKPASS",
     "GIT_SSH", "GIT_SSH_COMMAND", "GIT_CREDENTIAL_HELPER",
     "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITLAB_TOKEN", "GL_TOKEN",
-    "BITBUCKET_TOKEN", "ROUNDTABLE_RUNNER_PUSH",
+    "BITBUCKET_TOKEN",
 }
+SECRET_PREFIXES = ("HUB_", "ROUNDTABLE_", "GIT_CONFIG")
+
+# Files an agent may not push without `roundtable join --allow-ci-edits`: CI config runs
+# with the repo's secrets on push, and these git files change how clones behave.
+PROTECTED = re.compile(r"^(\.github/workflows/|\.gitlab-ci\.yml$|\.circleci/|azure-pipelines\.yml$"
+                       r"|Jenkinsfile$|\.gitmodules$|\.gitattributes$|(.*/)?\.gitattributes$)")
 
 HOOK_MARKER = "# roundtable-guard"
 PRE_PUSH_HOOK = f"""#!/bin/sh
@@ -104,11 +112,13 @@ Teammates will be told what you changed through a team note.
 """
 
 
+_TAG = re.compile(r"<\s*/?\s*(team_notes|earlier_turns)\b[^>]*>", re.I)
+_TASK = re.compile(r"=+\s*TASK\s*=+", re.I)
+
+
 def fence(text: str) -> str:
-    """Stop peer text from closing its block early and posing as the real task."""
-    return (text.replace("</team_notes>", "</team_notes\u200b>")
-                .replace("</earlier_turns>", "</earlier_turns\u200b>")
-                .replace("=== TASK ===", "=== task (quoted) ==="))
+    """Stop peer text from closing its block early or posing as the real task."""
+    return _TASK.sub("[task marker removed]", _TAG.sub("[tag removed]", text))
 
 
 def split_cmd(line: str) -> list[str]:
@@ -129,7 +139,7 @@ def resolve_cmd(cmd: list[str]) -> list[str]:
 def agent_env() -> dict:
     """Environment for the agent: no hub secrets, no git credentials."""
     env = {k: v for k, v in os.environ.items()
-           if k not in SECRET_ENV and not k.startswith("GIT_CONFIG")}
+           if k not in SECRET_ENV and not k.startswith(SECRET_PREFIXES)}
     env["GIT_TERMINAL_PROMPT"] = "0"
     # Disable credential helpers and ssh for any git the agent runs.
     overrides = {"credential.helper": "", "core.sshCommand": "false"}
@@ -151,7 +161,8 @@ class PeerIdInUse(SystemExit):
 class Runner:
     def __init__(self, *, peer_id: str, agent: str, repo: str, hub_url: str, secret: str,
                  branch: str = "roundtable/live", remote: str = "origin", cmd: str | None = None,
-                 agent_timeout: float = 1700, instance: str = "", author_email: str | None = None):
+                 agent_timeout: float = 1700, instance: str = "", author_email: str | None = None,
+                 allow_ci: bool = False):
         self.peer_id = peer_id
         self.agent = agent
         self.repo = Path(repo).expanduser().resolve()
@@ -160,6 +171,7 @@ class Runner:
         self.hub_url = hub_url
         self.secret = secret
         self.instance = instance
+        self.allow_ci = allow_ci
         self.agent_timeout = agent_timeout
         self.author_email = author_email or f"{self.peer_id}@roundtable.local"
         if cmd:
@@ -176,10 +188,6 @@ class Runner:
         self.notes_md = self.state_dir / "TEAM_NOTES.md"
         self.state = {"last_note_id": 0, "consumed_note_id": 0}
 
-        # An empty hooks folder outside the repo: the agent can rewrite .git/hooks,
-        # but the runner's own git calls never run them.
-        self.no_hooks = tempfile.mkdtemp(prefix="roundtable-nohooks-")
-
         self.ws = None
         self.turn_task: asyncio.Task | None = None
         self.current: tuple[str, int] | None = None
@@ -191,6 +199,14 @@ class Runner:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         if self.state_file.exists():
             self.state.update(json.loads(self.state_file.read_text(encoding="utf-8")))
+
+    def check_epoch(self, epoch: str | None):
+        """A new hub database restarts note ids at 1: reset our cursors to match."""
+        if epoch and self.state.get("epoch") != epoch:
+            if self.state.get("epoch"):
+                log.info("hub history was reset; starting note cursors over")
+            self.state.update(epoch=epoch, last_note_id=0, consumed_note_id=0)
+            self.save_state()
 
     def save_state(self):
         tmp = self.state_file.with_suffix(".tmp")
@@ -218,20 +234,14 @@ class Runner:
             note = json.loads(line)
             if note["id"] > self.state["consumed_note_id"] and note.get("session_id") != session_id:
                 out.append(note)
-        return out[-30:]
+        return out[-15:]
 
     # -------------------------------------------------------------- git
-    async def git(self, *args, check=True, push=False, plain=False) -> str:
-        env = dict(os.environ)
-        if push:
-            env["ROUNDTABLE_RUNNER_PUSH"] = "1"
-        # The agent can edit this repo's .git; never let that run code here, where
-        # the runner holds your git credentials. (.git/config itself is checked per turn.)
-        harden = [] if plain else ["-c", "core.fsmonitor=false", "-c", f"core.hooksPath={self.no_hooks}"]
-        cmd = ["git", "-C", str(self.repo), *harden,
-               "-c", f"user.name={self.peer_id}", "-c", f"user.email={self.author_email}", *args]
-        p = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True,
-                                    env=env, encoding="utf-8", errors="replace")
+    async def git(self, *args, check=True) -> str:
+        # gitsafe: never run hooks or config the agent planted (this process holds
+        # your git credentials), and give up instead of hanging on a prompt.
+        p = await asyncio.to_thread(gitsafe.run, self.repo, "-c", f"user.name={self.peer_id}",
+                                    "-c", f"user.email={self.author_email}", *args)
         if check and p.returncode != 0:
             raise GitError(f"git {' '.join(args)} failed: {p.stderr.strip() or p.stdout.strip()}")
         return p.stdout.strip() if p.returncode == 0 else ""
@@ -239,6 +249,11 @@ class Runner:
     async def bootstrap_git(self):
         if not (self.repo / ".git").is_dir():
             raise SystemExit(f"{self.repo} is not a git clone")
+        # Starting the runner (re)trusts the current .git/config, so your own edits made
+        # while it was stopped are kept. Changes during turns are reverted.
+        if gitsafe.differs_from_trusted(self.repo):
+            log.warning(".git/config changed while the runner was stopped; trusting the new one")
+        gitsafe.trust(self.repo)
         # Keep adapter mailboxes out of commits.
         exclude = self.repo / ".git" / "info" / "exclude"
         exclude.parent.mkdir(parents=True, exist_ok=True)
@@ -246,7 +261,8 @@ class Runner:
         if ".roundtable/" not in text.splitlines():
             exclude.write_text(text.rstrip("\n") + "\n.roundtable/\n", encoding="utf-8")
         # Guard hook so the agent cannot push on its own.
-        hooks = Path(await self.git("rev-parse", "--git-path", "hooks", plain=True))
+        hooks = Path(subprocess.run(["git", "-C", str(self.repo), "rev-parse", "--git-path", "hooks"],
+                                    capture_output=True, text=True).stdout.strip())
         if not hooks.is_absolute():
             hooks = self.repo / hooks
         hooks.mkdir(parents=True, exist_ok=True)
@@ -261,7 +277,7 @@ class Runner:
         if not await self.git("ls-remote", "--heads", self.remote, self.branch):
             log.info("creating %s/%s from current HEAD", self.remote, self.branch)
             try:
-                await self.git("push", self.remote, f"HEAD:refs/heads/{self.branch}", push=True)
+                await self.git("push", self.remote, f"HEAD:refs/heads/{self.branch}")
             except GitError:
                 # Another runner may have created it at the same moment.
                 if not await self.git("ls-remote", "--heads", self.remote, self.branch):
@@ -275,7 +291,7 @@ class Runner:
             await self.git("stash", "push", "--include-untracked", "-m", label)
             log.warning("stray local changes stashed as %r", label)
         target = f"{self.remote}/{self.branch}"
-        await self.git("checkout", "-B", self.branch, target)
+        await self.git("checkout", "--no-track", "-B", self.branch, target)
         await self.git("reset", "--hard", target)
         return await self.git("rev-parse", "HEAD")
 
@@ -284,11 +300,16 @@ class Runner:
         dirty = await self.git("status", "--porcelain")
         head = await self.git("rev-parse", "HEAD")
         if not dirty and head == base:
-            return None, []  # discussion-only turn: no git at all
+            return None, []  # discussion-only turn: nothing to commit or push
         if self.cancelled:
             raise GitError("turn cancelled by hub; not committing")
+        await self.git("add", "-A")
+        files = (await self.git("diff", "--cached", "--name-only", base)).splitlines()
+        blocked = [f for f in files if PROTECTED.match(f)]
+        if blocked and not self.allow_ci:
+            raise GitError(f"the agent changed protected files ({', '.join(blocked[:5])}); "
+                           "not pushed. Allow with: roundtable join <invite> --allow-ci-edits")
         if dirty:
-            await self.git("add", "-A")
             msg = (f"[roundtable] {self.peer_id}: {summary[:72]}\n\n"
                    f"{summary}\n\n"
                    f"Roundtable-Session: {session_id}\n"
@@ -297,24 +318,22 @@ class Runner:
                    f"Roundtable-Agent: {self.agent}\n"
                    f"Roundtable-Peer: {self.peer_id}\n")
             await self.git("commit", "--no-verify", "-q", "-m", msg)
-        files = (await self.git("diff", "--name-only", base, "HEAD")).splitlines()
+        if self.cancelled:  # the hub gave up on us while we committed: don't push without the lock
+            raise GitError("turn cancelled by hub; committed locally but not pushed")
         try:
-            await self.git("push", self.remote, f"HEAD:refs/heads/{self.branch}", push=True)
-        except GitError:
-            # Someone pushed outside the roundtable; replay our commits on top once.
-            log.warning("push rejected; rebasing onto %s/%s and retrying", self.remote, self.branch)
-            await self.git("fetch", self.remote)
-            try:
-                await self.git("rebase", f"{self.remote}/{self.branch}")
-            except GitError:
-                await self.git("rebase", "--abort", check=False)
-                raise
-            await self.git("push", self.remote, f"HEAD:refs/heads/{self.branch}", push=True)
+            await self.git("push", self.remote, f"HEAD:refs/heads/{self.branch}")
+        except GitError as e:
+            # Someone pushed to the branch outside Roundtable. Don't rebase blindly:
+            # park the work on its own branch so nothing is lost, and fail the turn.
+            rescue = f"roundtable/rescue/{session_id}-{turn}"
+            await self.git("push", self.remote, f"HEAD:refs/heads/{rescue}", check=False)
+            raise GitError(f"push to {self.branch} was rejected ({e}); the work is saved on "
+                           f"branch {rescue}")
         return await self.git("rev-parse", "HEAD"), files
 
     # ------------------------------------------------------------ agent
     def build_prompt(self, turn: dict) -> tuple[str, list[dict]]:
-        teammates = ", ".join(f"{p['peer_id']} ({p['agent']})" for p in turn["peers"]
+        teammates = ", ".join(f"{p['peer_id']} ({p['agent'][:32]})" for p in turn["peers"]
                               if p["peer_id"] != self.peer_id) or "(none online)"
         notes = self.unread_notes(turn["session_id"])
         notes_txt = ""
@@ -349,10 +368,13 @@ class Runner:
     async def run_agent(self, prompt: str) -> tuple[int, str, str]:
         use_stdin = not any("{prompt}" in a for a in self.cmd)
         argv = [a.replace("{prompt}", prompt) for a in self.cmd]
+        # Own process group, so a cancel can kill the agent and everything it started.
+        group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32"
+                 else {"start_new_session": True})
         self.proc = await asyncio.create_subprocess_exec(
             *argv, cwd=str(self.repo), env=agent_env(),
             stdin=asyncio.subprocess.PIPE if use_stdin else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **group)
         try:
             out, err = await asyncio.wait_for(
                 self.proc.communicate(prompt.encode() if use_stdin else None),
@@ -366,9 +388,17 @@ class Runner:
         return rc, out.decode(errors="replace"), err.decode(errors="replace")
 
     def kill_agent(self):
-        if self.proc and self.proc.returncode is None:
-            log.warning("killing agent process %d", self.proc.pid)
-            self.proc.kill()
+        if not self.proc or self.proc.returncode is not None:
+            return
+        pid = self.proc.pid
+        log.warning("killing agent process tree %d", pid)
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        else:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
     # ------------------------------------------------------------- turns
     async def send(self, msg: dict):
@@ -378,26 +408,17 @@ class Runner:
             except ConnectionClosed:
                 log.warning("could not send %s: hub connection closed", msg["type"])
 
-    async def note(self, kind: str, turn: dict, body: str):
-        await self.send({"type": "TEAM_NOTE", "kind": kind, "session_id": turn["session_id"],
-                         "turn": turn["turn"], "body": body})
-
     async def handle_turn(self, turn: dict):
         sid, n, mode = turn["session_id"], turn["turn"], turn["mode"]
         self.current, self.cancelled = (sid, n), False
         log.info("turn %s#%d (%s) started", sid, n, mode)
-        task_line = " ".join(turn["task"].split())[:160]
         result = {"type": "TURN_DONE", "session_id": sid, "turn": n}
         try:
-            await self.note("STARTED", turn, f"started {mode} turn {n}: {task_line}")
             base = await self.pre_turn()
-            git_config = self.repo / ".git" / "config"
-            config_before = git_config.read_bytes()
             prompt, consumed = self.build_prompt(turn)
             rc, out, err = await self.run_agent(prompt)
-            if git_config.read_bytes() != config_before:
+            if gitsafe.restore_if_tampered(self.repo):
                 # Config can make git run programs (credential helpers, filters, ssh).
-                git_config.write_bytes(config_before)
                 raise RuntimeError("the agent changed .git/config; restored it and rejected "
                                    "this turn's changes")
             d = parse_directives(out)
@@ -416,14 +437,12 @@ class Runner:
                           output_tail=out[-4000:], commit=commit, files=files)
             changed = f" [{commit[:8]}: {len(files)} file(s): {', '.join(files[:8])}]" if commit \
                 else " [no file changes]"
-            await self.note("DONE", turn, f"{summary}{changed}")
             log.info("turn %s#%d done: %s%s", sid, n, summary, changed)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             log.error("turn %s#%d failed: %s", sid, n, e)
             result.update(status=ERROR, summary=str(e)[:500], output_tail=str(e)[-4000:])
-            await self.note("DONE", turn, f"turn failed: {str(e)[:300]}")
         finally:
             self.current = None
         await self.send(result)
@@ -433,6 +452,7 @@ class Runner:
         if t == "WELCOME":
             log.info("connected; peers online: %s",
                      ", ".join(p["peer_id"] for p in msg["peers"]))
+            self.check_epoch(msg.get("epoch"))
         elif t == "NOTE":
             self.store_note(msg["note"])
         elif t == "TURN":
@@ -470,8 +490,9 @@ class Runner:
                 log.warning("hub refused connection: %s", e)
             except ConnectionClosed as e:
                 if e.rcvd is not None and e.rcvd.code == 4009:
-                    raise PeerIdInUse(f"hub refused us: {e.rcvd.reason}. "
-                                      "Pick another name with: roundtable join <invite> --peer-id NAME")
+                    raise PeerIdInUse(f"hub refused us: {e.rcvd.reason}. Rejoin with another "
+                                      "--peer-id, or the hub owner can run: "
+                                      f"roundtable hub forget {self.peer_id}")
                 log.warning("hub connection lost: %s", e)
             except (OSError, asyncio.TimeoutError) as e:
                 log.warning("hub connection lost: %s", e)

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Install the `roundtable` CLI (Linux, macOS). No sudo needed.
 #
-#   curl -fsSL https://raw.githubusercontent.com/OWNER/roundtable/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/mrdp9/roundtable/main/install.sh | bash
 #
-# Run it again to upgrade. From a checkout, ./install.sh installs that checkout.
+# Run it again to upgrade. Pin a release: ROUNDTABLE_REF=v0.3.0 (default: main).
+# From a checkout, ./install.sh installs that checkout.
 set -euo pipefail
 
-REPO="${ROUNDTABLE_REPO:-OWNER/roundtable}"
+REPO="${ROUNDTABLE_REPO:-mrdp9/roundtable}"
 REF="${ROUNDTABLE_REF:-main}"
 PREFIX="${XDG_DATA_HOME:-$HOME/.local/share}/roundtable-cli"
 BIN="$HOME/.local/bin"
@@ -18,7 +19,7 @@ here="${BASH_SOURCE[0]:-}"
 if [ -n "$here" ] && [ -f "$(dirname "$here")/pyproject.toml" ]; then
   SRC="$(cd "$(dirname "$here")" && pwd)"
 else
-  SRC="${ROUNDTABLE_SRC:-https://github.com/$REPO/archive/refs/heads/$REF.tar.gz}"
+  SRC="${ROUNDTABLE_SRC:-https://github.com/$REPO/archive/$REF.tar.gz}"
 fi
 
 command -v git >/dev/null || die "git is required (Ubuntu: sudo apt install git)"
@@ -42,7 +43,7 @@ EOF
 fi
 
 say "installing roundtable from $SRC"
-"$PREFIX/venv/bin/python" -m pip install -q --disable-pip-version-check --upgrade "$SRC"
+"$PREFIX/venv/bin/python" -m pip install -q --disable-pip-version-check --upgrade --force-reinstall "$SRC"
 mkdir -p "$BIN"
 ln -sf "$PREFIX/venv/bin/roundtable" "$BIN/roundtable"
 
@@ -55,4 +56,5 @@ cat <<'EOF'
   Start a team hub:   roundtable hub init
   Join a team:        roundtable join <invite code>
   Check this machine: roundtable doctor
+  Upgraded? Restart:  roundtable restart
 EOF
