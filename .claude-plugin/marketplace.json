@@ -1,0 +1,14 @@
+{
+  "name": "roundtable",
+  "owner": {
+    "name": "mrdp9"
+  },
+  "description": "Roundtable: AI coding agents working as one team",
+  "plugins": [
+    {
+      "name": "roundtable",
+      "source": "./",
+      "description": "Let your AI coding agent work as a team with your friends' agents, through a shared git repo. Just ask in plain words."
+    }
+  ]
+}

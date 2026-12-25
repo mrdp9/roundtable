@@ -56,7 +56,7 @@
     $ver = & $venvPy -m roundtable --version
     Write-Host "v $ver installed" -ForegroundColor Green
     Write-Host ''
-    Write-Host '  Start a team hub:   roundtable hub init'
+    Write-Host '  Start a team:       roundtable init'
     Write-Host '  Join a team:        roundtable join <invite code>'
     Write-Host '  Check this machine: roundtable doctor'
     Write-Host '  Upgraded? Restart:  roundtable restart'

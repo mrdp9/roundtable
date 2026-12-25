@@ -1,0 +1,10 @@
+{
+  "name": "roundtable",
+  "description": "Let your AI coding agent work as a team with your friends' agents, through a shared git repo. Just ask in plain words.",
+  "author": {
+    "name": "mrdp9"
+  },
+  "homepage": "https://github.com/mrdp9/roundtable",
+  "repository": "https://github.com/mrdp9/roundtable",
+  "license": "MIT"
+}

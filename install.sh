@@ -53,7 +53,7 @@ case ":$PATH:" in
   *) echo "  Add it to your PATH:  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && exec \$SHELL"; echo;;
 esac
 cat <<'EOF'
-  Start a team hub:   roundtable hub init
+  Start a team:       roundtable init
   Join a team:        roundtable join <invite code>
   Check this machine: roundtable doctor
   Upgraded? Restart:  roundtable restart

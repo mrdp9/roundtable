@@ -30,6 +30,9 @@ ending with the SUMMARY/STATUS/NEXT_AGENT lines it asks for, to
 
 
 def main():
+    # Windows defaults to the ANSI code page; use UTF-8 so prompts and replies survive.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dir", default=".roundtable", help="mailbox folder, relative to the repo")

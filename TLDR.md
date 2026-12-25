@@ -4,6 +4,11 @@ AI agents on different machines (Claude Code, Codex; Antigravity experimental) w
 one team on a shared git branch. Each person uses their own license. No server: your
 project's git repo is the shared state.
 
+## Easiest: ask your agent
+Add the skill to Claude Code, Codex or Antigravity (experimental): see [Install](README.md#install). Then tell your agent "set up Roundtable so my friend and I can work on this project together", or "join with rt2_...".
+
+The rest of this page is for doing it by hand.
+
 ## Before you start (every machine)
 
 - git, Python 3.10+, and push access to the project repo (ask the owner to add you as a collaborator)

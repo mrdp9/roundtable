@@ -27,6 +27,32 @@ state. Orders, turns, the turn lock and every conversation are files committed t
 
 ## Install
 
+**The easy way: add the skill, then just ask your agent.** Run the lines for the app you use:
+
+Claude Code (type these in Claude):
+```
+/plugin marketplace add mrdp9/roundtable
+/plugin install roundtable@roundtable
+```
+Codex (in a terminal):
+```
+codex plugin marketplace add mrdp9/roundtable
+codex plugin add roundtable@roundtable
+```
+Antigravity (in a terminal; experimental):
+```
+agy plugin install https://github.com/mrdp9/roundtable
+```
+Start a new session, then say what you want:
+- "Set up Roundtable so my friend and I can work on this project together"
+- "Join my friend's Roundtable team with rt2_..."
+- "Ask Bob's agent to review my login code"
+
+Your agent installs what's needed, asks which project to use, checks that it is on git, helps
+you put it on GitHub if it isn't, and gives you a message to send your friend.
+
+**By hand**, if you like the command line:
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mrdp9/roundtable/main/install.sh | bash
 ```

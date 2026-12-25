@@ -34,6 +34,52 @@ def wait_for(cond, what, timeout=60):
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
+    # The agent must not inherit Claude Code session variables, but keep login settings.
+    sys.path.insert(0, str(ROOT))
+    from roundtable.runner import agent_env
+    saved = {k: os.environ.get(k) for k in
+             ("CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDECODE", "CLAUDE_CODE_OAUTH_TOKEN")}
+    try:
+        os.environ["CLAUDE_CODE_MESSAGING_TOKEN"] = "dummy"
+        os.environ["CLAUDECODE"] = "dummy"
+        os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "dummy"
+        env = agent_env()
+        assert "CLAUDE_CODE_MESSAGING_TOKEN" not in env, "session token leaked to agent"
+        assert "CLAUDECODE" not in env, "session flag leaked to agent"
+        assert env.get("CLAUDE_CODE_OAUTH_TOKEN") == "dummy", "login token was dropped"
+        print("ok  agent_env drops session variables and keeps login settings")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    # The Antigravity adapter must pass non-ASCII text both ways, whatever the console code page.
+    ag_dir = Path(tempfile.mkdtemp(prefix="roundtable-ag-"))
+    ag_env = {k: v for k, v in os.environ.items()
+              if k not in ("PYTHONUTF8", "PYTHONIOENCODING")}
+    ag = subprocess.Popen(
+        [PY, "-m", "roundtable.adapters.antigravity", "--dir", str(ag_dir / "mailbox"),
+         "--poll", "0.2", "--settle", "0.4"],
+        cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, env=ag_env)
+    try:
+        ag.stdin.write("café → 完了".encode("utf-8"))
+        ag.stdin.close()
+        turn = ag_dir / "mailbox" / "inbox" / "TURN.md"
+        wait_for(lambda: turn.exists() and turn.stat().st_size > 0, "the antigravity inbox turn")
+        assert "café → 完了" in turn.read_text(encoding="utf-8"), "prompt garbled in inbox"
+        with open(ag_dir / "mailbox" / "outbox" / "REPLY.md", "w",
+                  encoding="utf-8", newline="\n") as f:
+            f.write("完了 → ok\nSUMMARY: done ✓\n")
+        out, _ = ag.communicate(timeout=30)
+        assert ag.returncode == 0, f"antigravity adapter exited with {ag.returncode}"
+        assert "完了 → ok" in out.decode("utf-8"), "reply garbled on stdout"
+        print("ok  antigravity adapter passes UTF-8 prompts and replies")
+    finally:
+        if ag.poll() is None:
+            ag.kill()
+            ag.wait()
     tmp = Path(tempfile.mkdtemp(prefix="roundtable-e2e-"))
     print("workdir", tmp)
     os.environ["ROUNDTABLE_POLL"] = "1"

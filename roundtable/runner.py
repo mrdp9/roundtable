@@ -56,6 +56,15 @@ SECRET_ENV = {
 }
 SECRET_PREFIXES = ("HUB_", "ROUNDTABLE_", "GIT_CONFIG")
 
+# Variables of the Claude Code session that may have started the runner. Inherited, they
+# would make a child agent think it runs inside that session. Login/provider settings
+# (CLAUDE_CODE_OAUTH_TOKEN, CLAUDE_CODE_USE_BEDROCK, CLAUDE_CONFIG_DIR, ANTHROPIC_*) are kept.
+SESSION_ENV = {"CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "AI_AGENT", "CLAUDE_CODE_ENTRYPOINT",
+               "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+               "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_SESSION_ATTENDED",
+               "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS", "CLAUDE_CODE_MESSAGING_SOCKET",
+               "CLAUDE_CODE_MESSAGING_TOKEN"}
+
 # Files an agent may not push without `roundtable join --allow-ci-edits`: CI config runs
 # with the repo's secrets on push, and these git files change how clones behave.
 PROTECTED = re.compile(r"^(\.github/workflows/|\.gitlab-ci\.yml$|\.circleci/|azure-pipelines\.yml$"
@@ -133,9 +142,9 @@ def resolve_cmd(cmd: list[str]) -> list[str]:
 
 
 def agent_env() -> dict:
-    """Environment for the agent: no git credentials."""
+    """Environment for the agent: no git credentials and no session variables."""
     env = {k: v for k, v in os.environ.items()
-           if k not in SECRET_ENV and not k.startswith(SECRET_PREFIXES)}
+           if k not in SECRET_ENV and k not in SESSION_ENV and not k.startswith(SECRET_PREFIXES)}
     env["GIT_TERMINAL_PROMPT"] = "0"
     # Disable credential helpers and ssh for any git the agent runs.
     overrides = {"credential.helper": "", "core.sshCommand": "false"}
