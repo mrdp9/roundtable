@@ -29,10 +29,14 @@ def git(*args, cwd=None):
                           text=True).stdout.strip()
 
 
+RT = [PY, "-m", "roundtable"]
+
+
 def order(hub, *args, check=True):
     env = {**os.environ, "HUB_SECRET": SECRET}
-    p = subprocess.run([PY, str(ROOT / "order.py"), "--hub", hub, *args], env=env,
-                       capture_output=True, text=True, encoding="utf-8", timeout=120)
+    cmd, rest = (["status"], []) if args[0] == "--status" else (["order"], list(args))
+    p = subprocess.run([*RT, *cmd, "--hub", hub, *rest], env=env,
+                       capture_output=True, text=True, encoding="utf-8", timeout=120, cwd=ROOT)
     print(p.stdout.rstrip())
     if check and p.returncode != 0:
         raise AssertionError(f"order failed ({p.returncode}): {p.stderr}")
@@ -66,6 +70,7 @@ def wait_for(cond, what, timeout=30):
 
 
 def main():
+    sys.stdout.reconfigure(encoding="utf-8")
     tmp = Path(tempfile.mkdtemp(prefix="roundtable-e2e-"))
     print("workdir", tmp)
     remote = tmp / "remote.git"
@@ -83,17 +88,20 @@ def main():
     hub_url = f"ws://127.0.0.1:{port}"
     db = tmp / "hub.db"
     procs = Procs()
-    hub_argv = [PY, str(ROOT / "hub.py"), "--port", str(port), "--db", str(db), "--max-turns", "6"]
+    os.environ["ROUNDTABLE_HOME"] = str(tmp / "client-home")
+    hub_argv = [*RT, "--home", str(tmp / "hub-home"), "hub", "serve",
+                "--port", str(port), "--db", str(db), "--max-turns", "6"]
 
-    def runner(peer, nxt):
+    def runner(peer, nxt, home=None):
         cmd = f'"{PY}" "{ROOT / "tests" / "fake_agent.py"}" --next {nxt} --done-at 3'
-        return procs.start(peer, [PY, str(ROOT / "runner.py"), "--peer-id", peer,
-                                  "--agent", "fake", "--repo", str(tmp / peer),
-                                  "--hub", hub_url, "--cmd", cmd], tmp)
+        return procs.start(home or peer, [*RT, "--home", str(tmp / f"{home or peer}-home"),
+                                          "runner", "serve", "--peer-id", peer,
+                                          "--agent", "fake", "--repo", str(tmp / peer),
+                                          "--hub", hub_url, "--cmd", cmd], tmp)
 
     def connected():
         p = order(hub_url, "--status", check=False)
-        return p.returncode == 0 and "alpha(fake)" in p.stdout and "beta(fake)" in p.stdout
+        return p.returncode == 0 and "alpha " in p.stdout and "beta " in p.stdout
 
     def live_log():
         return git("--git-dir", str(remote), "log", "--format=%an|%s", "roundtable/live").splitlines()
@@ -105,11 +113,18 @@ def main():
         wait_for(connected, "both runners to connect")
 
         # 1. Bad secret is refused at the handshake.
-        bad = subprocess.run([PY, str(ROOT / "order.py"), "--hub", hub_url, "--status"],
+        bad = subprocess.run([*RT, "status", "--hub", hub_url],
                              env={**os.environ, "HUB_SECRET": "wrong-secret-xxxxxxxx"},
-                             capture_output=True, text=True)
-        assert bad.returncode != 0 and "401" in bad.stderr, bad.stderr
+                             capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
+        assert bad.returncode != 0 and "rejected the secret" in bad.stderr, bad.stderr
         print("ok  bad secret rejected")
+
+        # 1b. A second install claiming an online name is refused, and says why.
+        imposter = runner("alpha", "beta", home="imposter")
+        imposter.wait(timeout=30)
+        assert "already in use" in (tmp / "imposter.log").read_text(encoding="utf-8")
+        assert connected()
+        print("ok  duplicate peer name refused; the original alpha stayed online")
 
         # 2. HANDOFF loop: alpha -> beta -> alpha, STATUS: DONE on turn 3.
         out = order(hub_url, "--to", "alpha", "--handoff", "build the thing").stdout

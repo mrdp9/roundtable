@@ -9,25 +9,24 @@ in SQLite so history survives restarts.
 
 The hub never talks to an LLM and never touches git.
 
-    HUB_SECRET=... python hub.py --host 100.x.y.z --port 8765 --db roundtable.db
+Started by `roundtable hub serve` (normally from the service `roundtable hub init` installs).
 """
 from __future__ import annotations
 
-import argparse
 import asyncio
 import hmac
 import logging
-import os
 import sqlite3
 import time
 import uuid
 from dataclasses import dataclass, field
 from http import HTTPStatus
 
-from websockets.asyncio.server import ServerConnection, serve
+from websockets.asyncio.server import ServerConnection
+from websockets.asyncio.server import serve as ws_serve
 from websockets.exceptions import ConnectionClosed
 
-from protocol import (
+from roundtable.protocol import (
     DONE,
     ERROR,
     HANDOFF,
@@ -182,6 +181,7 @@ class Peer:
     ws: ServerConnection
     # Future resolved by this peer's TURN_DONE for the turn it holds, if any.
     pending: tuple[str, int, asyncio.Future] | None = None
+    instance: str = ""
 
 
 @dataclass
@@ -253,13 +253,19 @@ class Hub:
         if not PEER_ID_RE.match(peer_id):
             await ws.close(4001, "invalid peer_id")
             return
+        instance = str(hello.get("instance", ""))
         old = self.peers.get(peer_id)
         if old is not None:
-            # A reconnect usually beats the old socket's ping timeout: replace it.
+            if old.instance != instance:
+                # A different install claims a name that is online: refuse it.
+                log.warning("refused second peer named %s from %s", peer_id, ws.remote_address)
+                await ws.close(4009, f"peer id {peer_id!r} is already in use")
+                return
+            # Same install reconnecting before its old socket timed out: replace it.
             log.info("peer %s reconnected; dropping its old connection", peer_id)
             self._fail_pending(old, "LOST")
             await old.ws.close(4002, "replaced by new connection")
-        peer = Peer(peer_id, str(hello.get("agent", "unknown")), ws)
+        peer = Peer(peer_id, str(hello.get("agent", "unknown")), ws, instance=instance)
         self.peers[peer_id] = peer
         log.info("peer %s (%s) connected from %s", peer_id, peer.agent, ws.remote_address)
         await self.send(ws, {"type": "WELCOME", "peers": self.roster()})
@@ -435,35 +441,12 @@ class Hub:
         return result, status
 
 
-async def main():
-    ap = argparse.ArgumentParser(description="Roundtable event hub")
-    ap.add_argument("--host", default=os.environ.get("HUB_BIND", "127.0.0.1"),
-                    help="bind address; use your Tailscale IP, not 0.0.0.0 on a public host")
-    ap.add_argument("--port", type=int, default=int(os.environ.get("HUB_PORT", "8765")))
-    ap.add_argument("--db", default=os.environ.get("HUB_DB", "roundtable.db"))
-    ap.add_argument("--max-turns", type=int, default=int(os.environ.get("MAX_TURNS", "12")),
-                    help="hard ceiling on turns per HANDOFF session")
-    ap.add_argument("--turn-timeout", type=float,
-                    default=float(os.environ.get("TURN_TIMEOUT", "1800")),
-                    help="seconds a peer may hold the lock for one turn")
-    ap.add_argument("--transcript-turns", type=int, default=6,
-                    help="how many earlier turns of the session to send with each TURN")
-    args = ap.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
-
-    secret = os.environ.get("HUB_SECRET", "")
+async def serve(secret: str, host: str, port: int, db: str, max_turns: int = 12,
+                turn_timeout: float = 1800, transcript_turns: int = 6):
     if len(secret) < 16:
-        raise SystemExit("set HUB_SECRET to a random string of at least 16 characters")
-
-    hub = Hub(secret, Store(args.db), args.max_turns, args.turn_timeout, args.transcript_turns)
-    async with serve(hub.handler, args.host, args.port, process_request=hub.process_request,
-                     ping_interval=20, ping_timeout=20, max_size=8 * 2**20):
-        log.info("hub listening on ws://%s:%d (db=%s)", args.host, args.port, args.db)
+        raise SystemExit("hub secret must be at least 16 characters")
+    hub = Hub(secret, Store(db), max_turns, turn_timeout, transcript_turns)
+    async with ws_serve(hub.handler, host, port, process_request=hub.process_request,
+                        ping_interval=20, ping_timeout=20, max_size=8 * 2**20):
+        log.info("hub listening on ws://%s:%d (db=%s)", host, port, db)
         await asyncio.Future()
-
-
-if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        pass

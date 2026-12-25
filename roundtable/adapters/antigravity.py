@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """File-mailbox adapter for agents that live inside an IDE (Google Antigravity).
 
-runner.py starts this as the "agent command" with the prompt on stdin.
+The runner starts this as the "agent command" with the prompt on stdin.
 It writes the prompt to .roundtable/inbox/TURN.md in the repo, then waits for
 the IDE agent to write its reply to .roundtable/outbox/REPLY.md, and prints
 that reply to stdout as if it were a CLI agent.
@@ -27,7 +27,8 @@ from pathlib import Path
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dir", default=".roundtable", help="mailbox folder, relative to the repo")
     ap.add_argument("--poll", type=float, default=2.0)
     ap.add_argument("--settle", type=float, default=3.0,

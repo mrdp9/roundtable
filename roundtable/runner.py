@@ -11,12 +11,10 @@ Git costs zero LLM tokens: it is all subprocess calls here. Team notes from
 peers are written to local files only; they reach the agent's context the next
 time this agent is actually given a turn.
 
-    HUB_SECRET=... python runner.py --peer-id claude --agent claude \
-        --repo ~/work/project --hub ws://100.x.y.z:8765
+Started by `roundtable runner serve` (normally from the service `roundtable join` installs).
 """
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import logging
@@ -31,7 +29,7 @@ from pathlib import Path
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from protocol import (
+from roundtable.protocol import (
     CONTINUE,
     DONE,
     ERROR,
@@ -43,14 +41,13 @@ from protocol import (
 )
 
 log = logging.getLogger("runner")
-HERE = Path(__file__).resolve().parent
 
 # Command templates. "{prompt}" in an argument is replaced by the prompt;
 # without it the prompt is sent on stdin. Override with --cmd.
 AGENT_PRESETS = {
     "claude": ["claude", "-p", "--permission-mode", "acceptEdits", "--output-format", "text"],
     "codex": ["codex", "exec", "--full-auto", "-"],
-    "antigravity": [sys.executable, str(HERE / "adapters" / "antigravity_file.py")],
+    "antigravity": [sys.executable, "-m", "roundtable.adapters.antigravity"],
 }
 
 # Never handed to the agent process.
@@ -103,6 +100,14 @@ Teammates will be told what you changed through a team note.
 """
 
 
+def split_cmd(line: str) -> list[str]:
+    """Split a command line the way the local shell would (keeps Windows backslashes)."""
+    if sys.platform != "win32":
+        return shlex.split(line)
+    parts = shlex.split(line, posix=False)
+    return [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in "\"'" else p for p in parts]
+
+
 def resolve_cmd(cmd: list[str]) -> list[str]:
     exe = shutil.which(cmd[0])
     if exe is None:
@@ -128,19 +133,26 @@ class GitError(RuntimeError):
     pass
 
 
+class PeerIdInUse(SystemExit):
+    pass
+
+
 class Runner:
-    def __init__(self, args):
-        self.peer_id = args.peer_id
-        self.agent = args.agent
-        self.repo = Path(args.repo).resolve()
-        self.remote = args.remote
-        self.branch = args.branch
-        self.hub_url = args.hub
-        self.secret = os.environ.get("HUB_SECRET", "")
-        self.agent_timeout = args.agent_timeout
-        self.author_email = args.author_email or f"{self.peer_id}@roundtable.local"
-        if args.cmd:
-            cmd = shlex.split(args.cmd)
+    def __init__(self, *, peer_id: str, agent: str, repo: str, hub_url: str, secret: str,
+                 branch: str = "roundtable/live", remote: str = "origin", cmd: str | None = None,
+                 agent_timeout: float = 1700, instance: str = "", author_email: str | None = None):
+        self.peer_id = peer_id
+        self.agent = agent
+        self.repo = Path(repo).expanduser().resolve()
+        self.remote = remote
+        self.branch = branch
+        self.hub_url = hub_url
+        self.secret = secret
+        self.instance = instance
+        self.agent_timeout = agent_timeout
+        self.author_email = author_email or f"{self.peer_id}@roundtable.local"
+        if cmd:
+            cmd = split_cmd(cmd)
         elif self.agent in AGENT_PRESETS:
             cmd = AGENT_PRESETS[self.agent]
         else:
@@ -422,6 +434,7 @@ class Runner:
                     await ws.send(encode({
                         "type": "HELLO", "protocol": PROTOCOL_VERSION, "role": "peer",
                         "peer_id": self.peer_id, "agent": self.agent,
+                        "instance": self.instance,
                         "last_note_id": self.state["last_note_id"]}))
                     async for raw in ws:
                         await self.on_message(decode(raw))
@@ -429,7 +442,12 @@ class Runner:
                 if e.response.status_code == 401:
                     raise SystemExit("hub rejected HUB_SECRET")
                 log.warning("hub refused connection: %s", e)
-            except (OSError, ConnectionClosed, asyncio.TimeoutError) as e:
+            except ConnectionClosed as e:
+                if e.rcvd is not None and e.rcvd.code == 4009:
+                    raise PeerIdInUse(f"hub refused us: {e.rcvd.reason}. "
+                                      "Pick another name with: roundtable join <invite> --peer-id NAME")
+                log.warning("hub connection lost: %s", e)
+            except (OSError, asyncio.TimeoutError) as e:
                 log.warning("hub connection lost: %s", e)
             finally:
                 self.ws = None
@@ -440,38 +458,3 @@ class Runner:
                     self.turn_task.cancel()
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 30)
-
-
-def main():
-    ap = argparse.ArgumentParser(description="Roundtable sidecar daemon")
-    env = os.environ.get
-    ap.add_argument("--peer-id", default=env("PEER_ID"),
-                    help="this node's name on the team, e.g. claude  [env PEER_ID]")
-    ap.add_argument("--agent", default=env("AGENT"),
-                    help="claude | codex | antigravity | custom  [env AGENT]")
-    ap.add_argument("--repo", default=env("REPO_DIR"),
-                    help="path to a dedicated clone for this agent  [env REPO_DIR]")
-    ap.add_argument("--hub", default=env("HUB_URL", "ws://127.0.0.1:8765"))
-    ap.add_argument("--remote", default="origin")
-    ap.add_argument("--branch", default=env("HUB_BRANCH", "roundtable/live"))
-    ap.add_argument("--cmd", default=env("AGENT_CMD") or None,
-                    help="agent command line; {prompt} is replaced, else stdin is used [env AGENT_CMD]")
-    ap.add_argument("--agent-timeout", type=float, default=1700,
-                    help="seconds before the agent is killed (keep below the hub's turn timeout)")
-    ap.add_argument("--author-email")
-    args = ap.parse_args()
-    for name in ("peer_id", "agent", "repo"):
-        if not getattr(args, name):
-            ap.error(f"--{name.replace('_', '-')} is required")
-    logging.basicConfig(level=logging.INFO,
-                        format=f"%(asctime)s runner[{args.peer_id}] %(message)s")
-    if len(os.environ.get("HUB_SECRET", "")) < 16:
-        raise SystemExit("set HUB_SECRET (same value as the hub)")
-    try:
-        asyncio.run(Runner(args).serve())
-    except KeyboardInterrupt:
-        pass
-
-
-if __name__ == "__main__":
-    main()

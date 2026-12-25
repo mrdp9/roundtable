@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "roundtable-agents"
+dynamic = ["version"]
+description = "Connect AI coding agents (Claude Code, Codex, Antigravity) on separate machines into one team"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["websockets>=13.0"]
+
+[project.scripts]
+roundtable = "roundtable.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["roundtable*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "roundtable.__version__" }

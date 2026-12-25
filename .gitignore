@@ -3,3 +3,6 @@ __pycache__/
 *.db-wal
 *.db-shm
 .roundtable/
+*.egg-info/
+build/
+dist/
