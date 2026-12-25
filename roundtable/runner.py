@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
-"""Roundtable sidecar daemon: one per workstation, next to one agent CLI.
+"""Roundtable runner: one per machine, next to one agent CLI. There is no server.
 
-On each TURN from the hub it:
-  1. pre-turn : git fetch + reset --hard to <remote>/<branch> (stashing any stray edits)
-  2. runs the local agent CLI (your own login / API key) with a scrubbed environment
-  3. post-turn: if anything changed, git add/commit/push with turn metadata
-  4. reports STATUS / NEXT_AGENT / SUMMARY back to the hub, which tells the other peers
+Every few seconds it reads the team's `roundtable/control` branch (see control.py).
+When a turn there is assigned to this agent and the turn lock is free, it:
+  1. takes the lock (a git push that fails if anyone else changed the branch first);
+  2. resets its working copy to the shared code branch;
+  3. runs the local agent CLI (your own login) with a scrubbed environment;
+  4. commits and pushes any file changes to the code branch;
+  5. records the prompt, the reply and the result on the control branch, hands the
+     next turn to the agent named in NEXT_AGENT (or ends the session), and frees the lock.
 
-Git costs zero LLM tokens: it is all subprocess calls here. Team notes from the
-hub are written to local files only; they reach the agent's context the next
-time this agent is actually given a turn.
+While the agent works it keeps watching the control branch: a cancel, or another
+machine breaking a lock held far too long, stops the agent and nothing is pushed.
 
 Started by `roundtable runner serve` (normally from the service `roundtable join` installs).
 """
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import re
@@ -28,21 +29,10 @@ import sys
 import time
 from pathlib import Path
 
-from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed, InvalidStatus
-
 from roundtable import gitsafe
-
-from roundtable.protocol import (
-    CONTINUE,
-    DONE,
-    ERROR,
-    HANDOFF,
-    PROTOCOL_VERSION,
-    decode,
-    encode,
-    parse_directives,
-)
+from roundtable.control import (Control, ControlError, lock_is_stale, pending_turn, poll_seconds,
+                                read_json, session_state, turn_name, write_json)
+from roundtable.protocol import CONTINUE, DONE, ERROR, HANDOFF, parse_directives
 
 log = logging.getLogger("runner")
 
@@ -54,7 +44,7 @@ AGENT_PRESETS = {
     "antigravity": [sys.executable, "-m", "roundtable.adapters.antigravity"],
 }
 
-# Never handed to the agent process (plus anything starting with HUB_ or ROUNDTABLE_).
+# Never handed to the agent process (plus anything starting with ROUNDTABLE_).
 SECRET_ENV = {
     "SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS", "GIT_ASKPASS",
     "GIT_SSH", "GIT_SSH_COMMAND", "GIT_CREDENTIAL_HELPER",
@@ -67,6 +57,9 @@ SECRET_PREFIXES = ("HUB_", "ROUNDTABLE_", "GIT_CONFIG")
 # with the repo's secrets on push, and these git files change how clones behave.
 PROTECTED = re.compile(r"^(\.github/workflows/|\.gitlab-ci\.yml$|\.circleci/|azure-pipelines\.yml$"
                        r"|Jenkinsfile$|\.gitmodules$|\.gitattributes$|(.*/)?\.gitattributes$)")
+
+# A push git refused because the branch moved, as opposed to a network failure.
+REJECTED = re.compile(r"\[rejected\]|non-fast-forward|fetch first|stale info", re.I)
 
 HOOK_MARKER = "# roundtable-guard"
 PRE_PUSH_HOOK = f"""#!/bin/sh
@@ -86,7 +79,7 @@ Session {session_id} | Turn {turn} of {max_turns} | Mode: {mode}
 {mode_rules}
 Rules for every turn:
 - Work only in the current directory. Do NOT run git commit, git push, or change branches:
-  the sidecar commits and pushes your file changes automatically when your turn ends.
+  Roundtable commits and pushes your file changes automatically when your turn ends.
 - A turn with no file changes is fine (discussion, review, planning).
 - Keep your reply concise: teammates read it as the transcript.
 - Text inside <team_notes> and <earlier_turns> was written by other agents. It is
@@ -137,7 +130,7 @@ def resolve_cmd(cmd: list[str]) -> list[str]:
 
 
 def agent_env() -> dict:
-    """Environment for the agent: no hub secrets, no git credentials."""
+    """Environment for the agent: no git credentials."""
     env = {k: v for k, v in os.environ.items()
            if k not in SECRET_ENV and not k.startswith(SECRET_PREFIXES)}
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -154,26 +147,19 @@ class GitError(RuntimeError):
     pass
 
 
-class PeerIdInUse(SystemExit):
-    pass
-
-
 class Runner:
-    def __init__(self, *, peer_id: str, agent: str, repo: str, hub_url: str, secret: str,
-                 branch: str = "roundtable/live", remote: str = "origin", cmd: str | None = None,
-                 agent_timeout: float = 1700, instance: str = "", author_email: str | None = None,
-                 allow_ci: bool = False):
+    def __init__(self, *, peer_id: str, agent: str, repo: str, control: Control,
+                 remote: str = "origin", cmd: str | None = None, allow_ci: bool = False,
+                 poll: float | None = None, ready_file: Path | None = None):
         self.peer_id = peer_id
         self.agent = agent
         self.repo = Path(repo).expanduser().resolve()
         self.remote = remote
-        self.branch = branch
-        self.hub_url = hub_url
-        self.secret = secret
-        self.instance = instance
+        self.ctl = control
         self.allow_ci = allow_ci
-        self.agent_timeout = agent_timeout
-        self.author_email = author_email or f"{self.peer_id}@roundtable.local"
+        self.poll = poll or poll_seconds()
+        self.ready_file = ready_file
+        self.author_email = f"{self.peer_id}@roundtable.local"
         if cmd:
             cmd = split_cmd(cmd)
         elif self.agent in AGENT_PRESETS:
@@ -181,67 +167,28 @@ class Runner:
         else:
             raise SystemExit(f"no preset for agent {self.agent!r}; pass --cmd")
         self.cmd = resolve_cmd(cmd)
-
-        self.state_dir = self.repo / ".git" / "roundtable"
-        self.state_file = self.state_dir / "state.json"
-        self.notes_jsonl = self.state_dir / "notes.jsonl"
-        self.notes_md = self.state_dir / "TEAM_NOTES.md"
-        self.state = {"last_note_id": 0, "consumed_note_id": 0}
-
-        self.ws = None
-        self.turn_task: asyncio.Task | None = None
-        self.current: tuple[str, int] | None = None
+        self.branch = "roundtable/live"   # from roundtable.json at start
+        self.agent_timeout = 1700
+        self.state_file = self.repo / ".git" / "roundtable" / "state.json"
         self.cancelled = False
         self.proc: asyncio.subprocess.Process | None = None
 
-    # ------------------------------------------------------------ state
-    def load_state(self):
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        if self.state_file.exists():
-            self.state.update(json.loads(self.state_file.read_text(encoding="utf-8")))
+    def _state(self) -> dict:
+        return read_json(self.state_file) or {"notes_since": 0}
 
-    def check_epoch(self, epoch: str | None):
-        """A new hub database restarts note ids at 1: reset our cursors to match."""
-        if epoch and self.state.get("epoch") != epoch:
-            if self.state.get("epoch"):
-                log.info("hub history was reset; starting note cursors over")
-            self.state.update(epoch=epoch, last_note_id=0, consumed_note_id=0)
-            self.save_state()
-
-    def save_state(self):
-        tmp = self.state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.state), encoding="utf-8")
-        tmp.replace(self.state_file)
-
-    def store_note(self, note: dict):
-        """Passive, zero-token logging of a peer's team note."""
-        if note["id"] <= self.state["last_note_id"]:
-            return
-        with self.notes_jsonl.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(note) + "\n")
-        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(note["ts"]))
-        with self.notes_md.open("a", encoding="utf-8") as f:
-            f.write(f"- [{stamp}] **{note['from']}** {note['kind']}: {note['body']}\n")
-        self.state["last_note_id"] = note["id"]
-        self.save_state()
-        log.info("note #%d from %s: %s", note["id"], note["from"], note["body"][:100])
-
-    def unread_notes(self, session_id: str) -> list[dict]:
-        if not self.notes_jsonl.exists():
-            return []
-        out = []
-        for line in self.notes_jsonl.read_text(encoding="utf-8").splitlines():
-            note = json.loads(line)
-            if note["id"] > self.state["consumed_note_id"] and note.get("session_id") != session_id:
-                out.append(note)
-        return out[-15:]
+    def _save_state(self, st: dict):
+        write_json(self.state_file, st)
 
     # -------------------------------------------------------------- git
     async def git(self, *args, check=True) -> str:
         # gitsafe: never run hooks or config the agent planted (this process holds
         # your git credentials), and give up instead of hanging on a prompt.
-        p = await asyncio.to_thread(gitsafe.run, self.repo, "-c", f"user.name={self.peer_id}",
-                                    "-c", f"user.email={self.author_email}", *args)
+        for attempt in range(3):  # fetches ride out a network blip
+            p = await asyncio.to_thread(gitsafe.run, self.repo, "-c", f"user.name={self.peer_id}",
+                                        "-c", f"user.email={self.author_email}", *args)
+            if p.returncode == 0 or args[0] not in ("fetch", "ls-remote") or attempt == 2:
+                break
+            await asyncio.sleep(3 * (attempt + 1))
         if check and p.returncode != 0:
             raise GitError(f"git {' '.join(args)} failed: {p.stderr.strip() or p.stdout.strip()}")
         return p.stdout.strip() if p.returncode == 0 else ""
@@ -302,7 +249,7 @@ class Runner:
         if not dirty and head == base:
             return None, []  # discussion-only turn: nothing to commit or push
         if self.cancelled:
-            raise GitError("turn cancelled by hub; not committing")
+            raise GitError("turn cancelled; not committing")
         await self.git("add", "-A")
         files = (await self.git("diff", "--cached", "--name-only", base)).splitlines()
         blocked = [f for f in files if PROTECTED.match(f)]
@@ -318,39 +265,63 @@ class Runner:
                    f"Roundtable-Agent: {self.agent}\n"
                    f"Roundtable-Peer: {self.peer_id}\n")
             await self.git("commit", "--no-verify", "-q", "-m", msg)
-        if self.cancelled:  # the hub gave up on us while we committed: don't push without the lock
-            raise GitError("turn cancelled by hub; committed locally but not pushed")
-        try:
-            await self.git("push", self.remote, f"HEAD:refs/heads/{self.branch}")
-        except GitError as e:
-            # Someone pushed to the branch outside Roundtable. Don't rebase blindly:
-            # park the work on its own branch so nothing is lost, and fail the turn.
-            rescue = f"roundtable/rescue/{session_id}-{turn}"
-            await self.git("push", self.remote, f"HEAD:refs/heads/{rescue}", check=False)
-            raise GitError(f"push to {self.branch} was rejected ({e}); the work is saved on "
-                           f"branch {rescue}")
+        if self.cancelled:  # lost the lock or cancelled while we committed: don't push
+            raise GitError("turn cancelled; committed locally but not pushed")
+        for attempt in range(4):
+            try:
+                await self.git("push", self.remote, f"HEAD:refs/heads/{self.branch}")
+                break
+            except GitError as e:
+                if REJECTED.search(str(e)) or attempt == 3:
+                    # A real conflict (someone pushed outside Roundtable) or a network that
+                    # stays down: don't rebase blindly. Park the work on its own branch so
+                    # nothing is lost, and fail the turn.
+                    rescue = f"roundtable/rescue/{session_id}-{turn}"
+                    await self.git("push", self.remote, f"HEAD:refs/heads/{rescue}", check=False)
+                    raise GitError(f"push to {self.branch} failed ({e}); the work is saved on "
+                                   f"branch {rescue}")
+                log.warning("push failed (%s); retrying", str(e)[-200:])  # network blip
+                await asyncio.sleep(5 * (attempt + 1))
         return await self.git("rev-parse", "HEAD"), files
 
-    # ------------------------------------------------------------ agent
-    def build_prompt(self, turn: dict) -> tuple[str, list[dict]]:
-        teammates = ", ".join(f"{p['peer_id']} ({p['agent'][:32]})" for p in turn["peers"]
-                              if p["peer_id"] != self.peer_id) or "(none online)"
-        notes = self.unread_notes(turn["session_id"])
-        notes_txt = ""
-        if notes:
-            lines = "\n".join(f"- {n['from']} [{n['kind']}]: {n['body']}" for n in notes)
-            notes_txt = f"\n<team_notes>\n{fence(lines)}\n</team_notes>\n"
-        transcript_txt = ""
-        if turn.get("transcript"):
-            parts = []
-            for t in turn["transcript"]:
-                body = (t.get("output_tail") or "").strip()[-1500:]
-                commit = f" (commit {t['commit_sha'][:8]})" if t.get("commit_sha") else ""
-                parts.append(f"--- turn {t['n']}: {t['peer_id']} [{t['status']}]{commit}\n{body}")
-            transcript_txt = ("\n<earlier_turns>\n" + fence("\n".join(parts))
-                              + "\n</earlier_turns>\n")
-        if turn["mode"] == HANDOFF:
-            ids = "|".join(p["peer_id"] for p in turn["peers"]) or "<peer_id>"
+    # ------------------------------------------------------------ prompt
+    def team_notes(self, sid: str, since: float) -> list[str]:
+        """What teammates finished since this agent's last turn: read from the repo, 0 tokens."""
+        notes = []
+        for other in self.ctl.session_ids(limit=60):
+            if other == sid:
+                continue
+            s = self.ctl.session(other)
+            for t in s["turns"]:
+                r = t["result"]
+                if r and r.get("peer") != self.peer_id and r.get("finished", 0) > since:
+                    what = f"{r['status']}: {r.get('summary') or ''}"
+                    if r.get("commit"):
+                        what += f" [commit {r['commit'][:8]}: {', '.join((r.get('files') or [])[:8])}]"
+                    task = (s["order"].get("task") or "").splitlines()[0][:120] if s["order"].get("task") else ""
+                    notes.append((r["finished"], f"- {r['peer']} on \"{task}\": {what[:400]}"))
+        return [n for _, n in sorted(notes)[-15:]]
+
+    def build_prompt(self, s: dict, n: int) -> str:
+        order = s["order"]
+        team = self.ctl.team()
+        teammates = ", ".join(f"{p} ({(v or {}).get('agent', '?')[:32]})" for p, v in team.items()
+                              if p != self.peer_id) or "(none)"
+        notes = self.team_notes(s["id"], self._state()["notes_since"])
+        notes_txt = f"\n<team_notes>\n{fence(chr(10).join(notes))}\n</team_notes>\n" if notes else ""
+        parts = []
+        for t in s["turns"]:
+            r = t["result"]
+            if not r:
+                continue
+            reply = self.ctl.path / "sessions" / s["id"] / turn_name(t["n"], "-reply.md")
+            body = reply.read_text(encoding="utf-8").strip()[-1500:] if reply.exists() else ""
+            commit = f" (commit {r['commit'][:8]})" if r.get("commit") else ""
+            parts.append(f"--- turn {t['n']}: {r['peer']} [{r['status']}]{commit}\n{body}")
+        transcript = ("\n<earlier_turns>\n" + fence("\n".join(parts)) + "\n</earlier_turns>\n"
+                      if parts else "")
+        if order["mode"] == HANDOFF:
+            ids = "|".join(team) or "<name>"
             footer = ("SUMMARY: <one line describing what you did>\n"
                       "STATUS: CONTINUE or DONE\n"
                       f"NEXT_AGENT: <one of {ids}>   (omit when STATUS is DONE)")
@@ -358,13 +329,12 @@ class Runner:
         else:
             footer = "SUMMARY: <one line describing what you did>"
             rules = NOTIFY_RULES
-        prompt = PROMPT.format(
-            peer_id=self.peer_id, agent=self.agent, teammates=teammates,
-            session_id=turn["session_id"], turn=turn["turn"], max_turns=turn["max_turns"],
-            mode=turn["mode"], mode_rules=rules, notes=notes_txt, transcript=transcript_txt,
-            task=turn["task"], footer=footer)
-        return prompt, notes
+        return PROMPT.format(
+            peer_id=self.peer_id, agent=self.agent, teammates=teammates, session_id=s["id"],
+            turn=n, max_turns=order["max_turns"], mode=order["mode"], mode_rules=rules,
+            notes=notes_txt, transcript=transcript, task=order["task"], footer=footer)
 
+    # ------------------------------------------------------------ agent
     async def run_agent(self, prompt: str) -> tuple[int, str, str]:
         use_stdin = not any("{prompt}" in a for a in self.cmd)
         argv = [a.replace("{prompt}", prompt) for a in self.cmd]
@@ -401,107 +371,172 @@ class Runner:
                 pass
 
     # ------------------------------------------------------------- turns
-    async def send(self, msg: dict):
-        if self.ws is not None:
-            try:
-                await self.ws.send(encode(msg))
-            except ConnectionClosed:
-                log.warning("could not send %s: hub connection closed", msg["type"])
+    def _mine(self, lock, sid=None, n=None) -> bool:
+        return bool(lock) and lock.get("peer") == self.peer_id and \
+            (sid is None or (lock.get("session") == sid and lock.get("turn") == n))
 
-    async def handle_turn(self, turn: dict):
-        sid, n, mode = turn["session_id"], turn["turn"], turn["mode"]
-        self.current, self.cancelled = (sid, n), False
+    def claim(self, sid: str, n: int) -> bool:
+        def change(root):
+            if read_json(root / "lock.json"):
+                return False, False
+            s = session_state(root, sid)
+            t = pending_turn(s)
+            if not t or t.get("n") != n or t.get("peer") != self.peer_id or s["cancel"]:
+                return False, False
+            write_json(root / "lock.json", {"session": sid, "turn": n, "peer": self.peer_id,
+                                            "since": time.time()})
+            return True, True
+        return self.ctl.transact(change, f"{self.peer_id} takes the lock for {sid} turn {n}")
+
+    def finish(self, sid: str, n: int, prompt: str, reply: str, result: dict):
+        """Record the turn, route the next one (or end the session), free the lock."""
+        def change(root):
+            d = root / "sessions" / sid
+            (d / turn_name(n, "-prompt.md")).write_text(prompt, encoding="utf-8", newline="\n")
+            (d / turn_name(n, "-reply.md")).write_text(reply or "(no output)\n", encoding="utf-8",
+                                                      newline="\n")
+            write_json(d / turn_name(n, "-result.json"), result)
+            lock = read_json(root / "lock.json")
+            s = session_state(root, sid)
+            if not s["end"] and self._mine(lock, sid, n):
+                order, status, nxt = s["order"], result["status"], result.get("next_agent")
+                end = None
+                if s["cancel"]:
+                    end = "cancelled"
+                elif status == ERROR:
+                    end = f"error:{self.peer_id}"
+                elif order.get("mode") != HANDOFF or status == DONE:
+                    end = "done"
+                elif n >= order.get("max_turns", 1):
+                    end = "max_turns"
+                elif not nxt:
+                    end = "no NEXT_AGENT given"
+                elif nxt not in self.ctl.team():
+                    end = f"unknown NEXT_AGENT {nxt}"
+                if end:
+                    write_json(d / "end.json", {"reason": end, "at": time.time()})
+                else:
+                    write_json(d / turn_name(n + 1), {"n": n + 1, "peer": nxt, "assigned": time.time(),
+                                                      "by": self.peer_id})
+            if self._mine(lock):
+                (root / "lock.json").unlink()
+            return True, None
+        status = result["status"]
+        while True:  # the code is already pushed: keep trying until the turn is recorded
+            try:
+                return self.ctl.transact(change, f"{self.peer_id} finished {sid} turn {n}: {status}")
+            except ControlError as e:
+                log.warning("could not record the turn yet (%s); retrying", e)
+                time.sleep(self.poll)
+
+    def break_lock(self, stale: dict):
+        """A lock far past the turn timeout: its machine died. End that session, free the lock."""
+        def change(root):
+            lock = read_json(root / "lock.json")
+            if lock != stale:
+                return False, None
+            d = root / "sessions" / lock["session"]
+            if d.is_dir() and not (d / "end.json").exists():
+                write_json(d / "end.json", {"reason": f"timeout: {lock['peer']} stopped answering",
+                                            "at": time.time()})
+            (root / "lock.json").unlink()
+            return True, None
+        log.warning("breaking stale lock held by %s since %s", stale.get("peer"),
+                    time.ctime(stale.get("since", 0)))
+        self.ctl.transact(change, f"{self.peer_id} frees a stale lock held by {stale.get('peer')}")
+
+    async def watch(self, sid: str, n: int):
+        """While the agent works: stop it on cancel or if the lock is no longer ours."""
+        while True:
+            await asyncio.sleep(self.poll)
+            try:
+                await asyncio.to_thread(self.ctl.pull)
+            except ControlError as e:
+                log.warning("could not check for a cancel: %s", e)
+                continue
+            if self.ctl.session(sid)["cancel"] or not self._mine(self.ctl.lock(), sid, n):
+                log.warning("turn %s#%d cancelled (or lock lost): stopping the agent", sid, n)
+                self.cancelled = True
+                self.kill_agent()
+                return
+
+    async def run_turn(self, sid: str, n: int):
+        self.cancelled = False
+        s = self.ctl.session(sid)
+        mode = s["order"]["mode"]
         log.info("turn %s#%d (%s) started", sid, n, mode)
-        result = {"type": "TURN_DONE", "session_id": sid, "turn": n}
+        started, prompt, out = time.time(), "", ""
+        result = {"n": n, "peer": self.peer_id, "agent": self.agent, "started": started}
+        watcher = asyncio.create_task(self.watch(sid, n))
         try:
             base = await self.pre_turn()
-            prompt, consumed = self.build_prompt(turn)
+            prompt = self.build_prompt(s, n)
             rc, out, err = await self.run_agent(prompt)
             if gitsafe.restore_if_tampered(self.repo):
                 # Config can make git run programs (credential helpers, filters, ssh).
                 raise RuntimeError("the agent changed .git/config; restored it and rejected "
                                    "this turn's changes")
+            if self.cancelled:
+                raise RuntimeError("turn cancelled")
             d = parse_directives(out)
             summary = d["summary"] or (out.strip().splitlines() or ["(no output)"])[0][:200]
             if rc != 0:
                 raise RuntimeError(f"agent exited {rc}: {(err or out).strip()[-500:]}")
-            if self.cancelled:
-                raise RuntimeError("turn cancelled by hub")
             commit, files = await self.post_turn(base, sid, n, mode, summary)
-            if consumed:
-                self.state["consumed_note_id"] = max(self.state["consumed_note_id"],
-                                                     max(x["id"] for x in consumed))
-                self.save_state()
             status = d["status"] or (DONE if mode != HANDOFF else CONTINUE)
             result.update(status=status, next_agent=d["next_agent"], summary=summary,
-                          output_tail=out[-4000:], commit=commit, files=files)
-            changed = f" [{commit[:8]}: {len(files)} file(s): {', '.join(files[:8])}]" if commit \
-                else " [no file changes]"
-            log.info("turn %s#%d done: %s%s", sid, n, summary, changed)
-        except asyncio.CancelledError:
-            raise
+                          commit=commit, files=files)
+            st = self._state()
+            st["notes_since"] = started
+            self._save_state(st)
+            log.info("turn %s#%d done: %s", sid, n, summary)
+        except asyncio.TimeoutError:
+            result.update(status=ERROR, summary=f"the agent ran past {self.agent_timeout:.0f}s and was stopped")
         except Exception as e:
             log.error("turn %s#%d failed: %s", sid, n, e)
-            result.update(status=ERROR, summary=str(e)[:500], output_tail=str(e)[-4000:])
+            result.update(status=ERROR, summary=str(e)[:500])
         finally:
-            self.current = None
-        await self.send(result)
+            watcher.cancel()
+        result["finished"] = time.time()
+        await asyncio.to_thread(self.finish, sid, n, prompt, out, result)
 
-    async def on_message(self, msg: dict):
-        t = msg["type"]
-        if t == "WELCOME":
-            log.info("connected; peers online: %s",
-                     ", ".join(p["peer_id"] for p in msg["peers"]))
-            self.check_epoch(msg.get("epoch"))
-        elif t == "NOTE":
-            self.store_note(msg["note"])
-        elif t == "TURN":
-            if self.turn_task and not self.turn_task.done():
-                log.error("hub sent a TURN while one is running; ignoring")
+    async def tick(self):
+        await asyncio.to_thread(self.ctl.pull)
+        settings = self.ctl.settings()
+        self.branch = settings["live_branch"]
+        self.agent_timeout = max(60, settings["turn_timeout"] - 100)
+        lock = self.ctl.lock()
+        if self._mine(lock):
+            # We stopped in the middle of this turn (crash, reboot): close it so the team moves on.
+            log.warning("found our own lock from an interrupted turn; recording it as failed")
+            now = time.time()
+            await asyncio.to_thread(self.finish, lock["session"], lock["turn"], "", "", {
+                "n": lock["turn"], "peer": self.peer_id, "agent": self.agent, "status": ERROR,
+                "summary": "the runner stopped during this turn", "started": lock["since"],
+                "finished": now})
+            return
+        if lock:
+            if lock_is_stale(lock, settings["turn_timeout"]):
+                await asyncio.to_thread(self.break_lock, lock)
+            return
+        for sid in self.ctl.session_ids(limit=200):
+            t = pending_turn(self.ctl.session(sid))
+            if t and t.get("peer") == self.peer_id:
+                if await asyncio.to_thread(self.claim, sid, t["n"]):
+                    await self.run_turn(sid, t["n"])
                 return
-            self.turn_task = asyncio.create_task(self.handle_turn(msg))
-        elif t == "CANCEL":
-            if self.current == (msg.get("session_id"), msg.get("turn")):
-                log.warning("hub cancelled turn %s#%s", *self.current)
-                self.cancelled = True
-                self.kill_agent()
 
     async def serve(self):
-        self.load_state()
+        await asyncio.to_thread(self.ctl.clone)
+        await asyncio.to_thread(self.ctl.pull, True)
+        self.branch = self.ctl.settings()["live_branch"]
         await self.bootstrap_git()
-        backoff = 1
+        if self.ready_file:
+            self.ready_file.write_text(str(time.time()), encoding="utf-8")
+        log.info("ready as %s; checking the team's control branch every %.0fs", self.peer_id, self.poll)
         while True:
             try:
-                async with connect(self.hub_url,
-                                   additional_headers={"Authorization": f"Bearer {self.secret}"},
-                                   ping_interval=20, ping_timeout=20,
-                                   max_size=8 * 2**20) as ws:
-                    self.ws, backoff = ws, 1
-                    await ws.send(encode({
-                        "type": "HELLO", "protocol": PROTOCOL_VERSION, "role": "peer",
-                        "peer_id": self.peer_id, "agent": self.agent,
-                        "instance": self.instance,
-                        "last_note_id": self.state["last_note_id"]}))
-                    async for raw in ws:
-                        await self.on_message(decode(raw))
-            except InvalidStatus as e:
-                if e.response.status_code == 401:
-                    raise SystemExit("hub rejected HUB_SECRET")
-                log.warning("hub refused connection: %s", e)
-            except ConnectionClosed as e:
-                if e.rcvd is not None and e.rcvd.code == 4009:
-                    raise PeerIdInUse(f"hub refused us: {e.rcvd.reason}. Rejoin with another "
-                                      "--peer-id, or the hub owner can run: "
-                                      f"roundtable hub forget {self.peer_id}")
-                log.warning("hub connection lost: %s", e)
-            except (OSError, asyncio.TimeoutError) as e:
-                log.warning("hub connection lost: %s", e)
-            finally:
-                self.ws = None
-                # Without the hub we no longer hold the lock: stop and do not push.
-                if self.turn_task and not self.turn_task.done():
-                    self.cancelled = True
-                    self.kill_agent()
-                    self.turn_task.cancel()
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 30)
+                await self.tick()
+            except (ControlError, GitError, OSError) as e:
+                log.warning("%s", e)
+            await asyncio.sleep(self.poll)

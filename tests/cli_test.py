@@ -10,11 +10,9 @@ import argparse
 import os
 import re
 import shlex
-import socket
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -47,6 +45,7 @@ def main():
         print("installed package into", tmp / "venv")
     os.environ["ROUNDTABLE_HOME"] = str(tmp / "home")
     os.environ["ROUNDTABLE_NO_PROMPT"] = "1"
+    os.environ["ROUNDTABLE_POLL"] = "2"
     svc = [] if a.services else ["--no-service"]
 
     remote = tmp / "project.git"
@@ -57,40 +56,28 @@ def main():
     for cmd in (["add", "."], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"],
                 ["push", "-q", "origin", "HEAD:main"]):
         subprocess.run(["git", *cmd], cwd=seed, check=True, capture_output=True)
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
 
     try:
         _, out = sh([*rt, "--version"])
-        _, out = sh([*rt, "hub", "init", "--repo", str(remote), "--bind", "127.0.0.1",
-                     "--port", str(port), *svc])
-        assert "Hub running" in out and "roundtable join rt1_" in out
-        print("ok  hub init started the hub and printed an invite\n")
+        _, out = sh([*rt, "init", "--repo", str(remote)])
+        assert "Team created" in out and "roundtable join rt2_" in out
+        print("ok  init created the team and printed a join code\n")
 
-        _, out = sh([*rt, "hub", "invite"])
-        code = re.search(r"rt1_\S+", out).group(0)
-
-        _, out = sh([*rt, "hub", "invite", "--runner-only"])
-        sys.path.insert(0, str(ROOT))
-        from roundtable import invite
-        assert "ORDER_TOKEN" in invite.decode(code)
-        assert "ORDER_TOKEN" not in invite.decode(re.search(r"rt1_\S+", out).group(0))
-        print("ok  full invite carries the order token; runner-only invite does not\n")
-
-        rc, out = sh([*rt, "join", "rt1_garbage"], check=False)
-        assert rc != 0 and "invite" in out
-        print("ok  a bad invite code gets a clear error\n")
+        _, out = sh([*rt, "invite"])
+        code = re.search(r"rt2_\S+", out).group(0)
+        rc, out = sh([*rt, "join", "rt2_garbage"], check=False)
+        assert rc != 0 and "join code" in out
+        print("ok  invite prints the code again; a bad code gets a clear error\n")
 
         agent_cmd = (subprocess.list2cmdline if os.name == "nt" else shlex.join)(
             [sys.executable, str(ROOT / "tests" / "fake_agent.py"), "--next", "nobody", "--done-at", "1"])
         _, out = sh([*rt, "join", code, "--agent", "fake", "--cmd", agent_cmd,
                      "--dir", str(tmp / "work"), *svc])
         peer = re.search(r"Joined as (\S+)", out).group(1)
-        print(f"ok  join cloned the project and brought '{peer}' online\n")
+        print(f"ok  join cloned the project and started '{peer}'\n")
 
         _, out = sh([*rt, "status"])
-        assert "hub (running)" in out and f"runner {peer} (running)" in out and peer in out
+        assert f"This machine: {peer} (running)" in out and f"● {peer}" in out
 
         _, out = sh([*rt, "order", "--to", peer, "add", "a", "file"])
         assert "session ended: done" in out
@@ -110,20 +97,14 @@ def main():
         print("ok  doctor reports all good and did not run a planted git hook\n")
 
         sh([*rt, "restart"])
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            rc, out = sh([*rt, "status"], check=False)
-            if rc == 0 and f"● {peer}" in out:
-                break
-            time.sleep(2)
-        else:
-            raise AssertionError("runner did not come back after restart")
-        print("ok  restart brought hub and runner back\n")
+        _, out = sh([*rt, "order", "--to", peer, "after", "restart"])
+        assert "session ended: done" in out
+        print("ok  after restart the runner takes orders again\n")
 
         _, out = sh([*rt, "stop"])
         rc, out = sh([*rt, "doctor"], check=False)
         assert rc != 0 and "roundtable start" in out
-        print("ok  doctor notices stopped services and says how to fix it\n")
+        print("ok  doctor notices a stopped runner and says how to fix it\n")
     finally:
         sh([*rt, "uninstall", "--yes", "--purge"], check=False)
     assert not (tmp / "home" / "config.json").exists()

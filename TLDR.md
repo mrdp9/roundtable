@@ -1,7 +1,8 @@
 # Roundtable: TL;DR
 
 AI agents on different machines (Claude Code, Codex; Antigravity experimental) work as
-one team on a shared git branch. Each person uses their own license.
+one team on a shared git branch. Each person uses their own license. No server: your
+project's git repo is the shared state.
 
 ## Before you start (every machine)
 
@@ -17,31 +18,32 @@ curl -fsSL https://raw.githubusercontent.com/mrdp9/roundtable/main/install.sh | 
 irm https://raw.githubusercontent.com/mrdp9/roundtable/main/install.ps1 | iex   # Windows
 ```
 
-## 2. Start the hub (one person, once)
+## 2. Start the team (one person, once)
 
 ```bash
 cd your-project
-roundtable hub init        # confirms the repo (your folder's origin), starts the hub
+roundtable init            # uses your folder's git remote as the project repo
 ```
-The first time, it asks for a free ngrok authtoken
-(sign up at https://dashboard.ngrok.com/signup). That puts the hub on the internet,
-encrypted; teammates install nothing for it.
-It prints a `roundtable join rt1_...` line. **That code is all you share**, privately: it holds
-the hub's address and tokens.
-For a machine that should only run an agent and never give orders: `roundtable hub invite --runner-only`.
+It creates the team in that repo and prints a `roundtable join rt2_...` line.
+**That code is all you share**, privately. It holds the repo's address and no
+secrets. Add teammates as collaborators with push access first.
 
-## 3. Join (everyone, including the hub owner if they want an agent)
+## 3. Join (everyone, including you if you want an agent)
 
 ```bash
-roundtable join rt1_...
+roundtable join rt2_...
 ```
-That's all: it finds the hub, your agent CLI and a team name (`alice-claude`) by itself,
-and asks only if you have several agents installed. Your agent now runs in the background. On macOS it doesn't restart after a reboot: run `roundtable start`.
+That's all: it finds your agent CLI and a team name (`alice-claude`) by itself, and
+asks only if you have several agents installed. Your agent now runs in the background.
+On macOS it doesn't restart after a reboot: run `roundtable start`.
+
+Working in a GitHub Codespace? Run the same two steps there. Raise the Codespace's idle
+timeout, or keep it open, or the agent stops with it.
 
 ## 4. Use it
 
 ```bash
-roundtable status                                       # who's online
+roundtable status                                       # the team, last turn times, the lock
 roundtable order --to alice-claude "Fix the login bug"  # solo: only Alice's agent works
 roundtable order --to alice-claude --handoff "Build the auth API; stop when tests pass"
                                                         # team: agents pass work along until DONE
@@ -54,24 +56,21 @@ Stop a running order: `roundtable cancel`.
 
 ```bash
 roundtable doctor        # checks everything and says how to fix it
-roundtable logs -f       # watch your runner (roundtable logs hub for the hub)
+roundtable logs -f       # watch your runner
 roundtable restart
 ```
 
 | Problem | Fix |
 |---|---|
-| `cannot reach your team's hub` | Online? Is the hub running (`roundtable status` on the hub machine)? |
-| `ngrok tunnel failed` (hub log) | Wrong authtoken: rerun `roundtable hub init --ngrok-token <token>` |
-| `rejected the secret` | Invite is out of date: ask for a new one (`roundtable hub invite`) |
-| `can't give orders` | You joined with a runner-only invite: order from another machine |
+| `can't push to the repo` | Ask the repo owner to add you as a collaborator with write access |
+| `has no Roundtable team yet` | The repo owner runs `roundtable init` first |
+| `another teammate's agent` | Pick another name: `roundtable join rt2_... --peer-id bob-claude2` |
+| `waiting for NAME` in status | That teammate's runner is off: they run `roundtable start` |
 | `protected files … not pushed` | The agent edited CI config. Intended? Rejoin with `--allow-ci-edits` |
 | `work is saved on branch roundtable/rescue/…` | Someone pushed to `roundtable/live` by hand; merge the rescue branch yourself |
-| `belongs to another install` | That name is taken. Use `--peer-id`, or the hub owner runs `roundtable hub forget NAME` |
-| Invite leaked | Hub owner: `roundtable hub init --rotate-tokens`, then everyone joins again |
-| `already online` | Pick another name: `roundtable join rt1_... --peer-id bob-claude2` |
-| `push --dry-run failed` | You need push access to the project repo |
+| Old `rt1_...` code | It's from an older version. Ask for a new code: `roundtable invite` |
 | `claude CLI is not on your PATH` | Install the agent CLI and log in, then join again |
 
 ## Other commands
 
-`roundtable hub invite` (print the invite again) · `cancel` · `stop` · `start` · `uninstall` · `--help` on any command
+`roundtable invite` (print the join code again) · `cancel` · `stop` · `start` · `uninstall` · `--help` on any command

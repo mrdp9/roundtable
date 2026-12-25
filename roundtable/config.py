@@ -1,4 +1,4 @@
-"""Where Roundtable keeps its config, logs and hub database, and how it protects them."""
+"""Where Roundtable keeps its config and logs, and how it protects them."""
 from __future__ import annotations
 
 import getpass
@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 def home() -> Path:
-    """Config, logs, pid files and the hub database all live here."""
+    """Config, logs, pid files and local copies of team state all live here."""
     if os.environ.get("ROUNDTABLE_HOME"):
         p = Path(os.environ["ROUNDTABLE_HOME"])
     elif sys.platform == "win32":
@@ -41,14 +41,14 @@ def load() -> dict:
     p = config_path()
     cfg = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
     if "instance" not in cfg:
-        # Identifies this install to the hub, so a restart isn't mistaken for a name clash.
+        # Identifies this install, so a team name stays with the machine that took it.
         cfg["instance"] = uuid.uuid4().hex
         save(cfg)
     return cfg
 
 
 def save(cfg: dict):
-    """Write config readable by the current user only: it holds the hub secret."""
+    """Write config readable by the current user only."""
     p = config_path()
     tmp = p.with_suffix(".tmp")
     if sys.platform != "win32":

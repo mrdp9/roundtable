@@ -1,109 +1,112 @@
-"""Talk to the hub as a client: status, and giving orders."""
+"""Giving orders and reading team state: all through the control branch (control.py)."""
 from __future__ import annotations
 
 import sys
 import time
 
-from websockets.asyncio.client import connect
-
-from roundtable.protocol import HANDOFF, NOTIFY_ONLY, PROTOCOL_VERSION, decode, encode
-
-
-class HubError(Exception):
-    pass
+from roundtable.control import (Control, ControlError, new_session_id, pending_turn, read_json,
+                                session_state, turn_name, write_json)
+from roundtable.protocol import HANDOFF, NOTIFY_ONLY
 
 
-def _connect(hub_url: str, secret: str):
-    return connect(hub_url, additional_headers={"Authorization": f"Bearer {secret}"},
-                   max_size=8 * 2**20, open_timeout=10)
+def place_order(ctl: Control, to: str, task: str, handoff: bool, max_turns: int | None,
+                by: str) -> dict:
+    ceiling = ctl.settings()["max_turns"]
+    turns = min(max_turns or ceiling, ceiling) if handoff else 1
+
+    def change(root):
+        team = ctl.team()
+        if to not in team:
+            raise ControlError(f"no agent named {to!r} on the team (team: {', '.join(team) or 'nobody yet'})")
+        sid = new_session_id()
+        d = root / "sessions" / sid
+        order = {"id": sid, "to": to, "task": task, "mode": HANDOFF if handoff else NOTIFY_ONLY,
+                 "max_turns": turns, "by": by, "created": time.time()}
+        write_json(d / "order.json", order)
+        write_json(d / turn_name(1), {"n": 1, "peer": to, "assigned": time.time(), "by": by})
+        return True, order
+    return ctl.transact(change, f"{by} orders {to}: {task.splitlines()[0][:60] if task else ''}")
 
 
-async def _hello(ws):
-    await ws.send(encode({"type": "HELLO", "protocol": PROTOCOL_VERSION, "role": "client"}))
-    await ws.recv()  # WELCOME
+def cancel(ctl: Control, sid: str | None, by: str) -> str:
+    def change(root):
+        lock = read_json(root / "lock.json")
+        target = sid or (lock or {}).get("session") or next(
+            (x for x in reversed(ctl.session_ids()) if not session_state(root, x)["end"]), None)
+        if not target or not (root / "sessions" / target).is_dir():
+            raise ControlError("no running session to cancel" if not sid else f"no session {sid!r}")
+        s = session_state(root, target)
+        if s["end"]:
+            raise ControlError(f"session {target} already ended ({s['end']['reason']})")
+        d = root / "sessions" / target
+        write_json(d / "cancel.json", {"by": by, "at": time.time()})
+        if (lock or {}).get("session") != target:
+            # No agent is working on it: end it now. Otherwise its runner stops the agent and ends it.
+            write_json(d / "end.json", {"reason": "cancelled", "at": time.time()})
+        return True, target
+    return ctl.transact(change, f"{by} cancels {sid or 'the running session'}")
 
 
-async def fetch_status(hub_url: str, secret: str) -> dict:
-    async with _connect(hub_url, secret) as ws:
-        await _hello(ws)
-        await ws.send(encode({"type": "STATUS"}))
-        while True:
-            msg = decode(await ws.recv())
-            if msg["type"] == "STATUS_REPLY":
-                return msg
+def describe_turn(t: dict) -> str:
+    r = t["result"]
+    line = f"■ turn {t['n']}: {r['peer']} {r['status']}"
+    if r.get("commit"):
+        line += f" commit {r['commit'][:8]} ({len(r.get('files') or [])} files)"
+    if r.get("next_agent") and r["status"] == "CONTINUE":
+        line += f" → {r['next_agent']}"
+    return line + (f"\n    {r['summary']}" if r.get("summary") else "")
 
 
-def print_status(st: dict, out=sys.stdout):
-    peers = st["peers"]
-    print(f"Peers online ({len(peers)}):", file=out)
-    for p in peers:
-        print(f"  ● {p['peer_id']:<24} {p['agent']}", file=out)
-    if not peers:
-        print("  (none)", file=out)
-    h = st["lock_holder"]
-    lock = f"held by {h['peer_id']} (session {h['session_id']}, turn {h['turn']})" if h else "free"
-    print(f"\nTurn lock: {lock}    Active sessions: {st['active_sessions']}", file=out)
-    if st["sessions"]:
+def follow(ctl: Control, sid: str, poll: float) -> int:
+    """Print the session's turns as they are recorded; exit 0 if it ends done."""
+    shown, waiting = set(), None
+    while True:
+        ctl.pull()
+        s = ctl.session(sid)
+        lock = ctl.lock() or {}
+        for t in s["turns"]:
+            if t["result"] and t["n"] not in shown:
+                shown.add(t["n"])
+                print(describe_turn(t), flush=True)
+        t = pending_turn(s)
+        if t:
+            now = (f"▶ turn {t['n']}: {t['peer']} is working" if lock.get("session") == sid
+                   else f"… turn {t['n']}: waiting for {t['peer']}"
+                        + (f" (lock held by {lock['peer']})" if lock else " to pick it up"))
+            if now != waiting:
+                print(now, flush=True)
+                waiting = now
+        if s["end"]:
+            print(f"● session ended: {s['end']['reason']}  (conversation: sessions/{sid} "
+                  f"on branch {ctl.branch})", flush=True)
+            return 0 if s["end"]["reason"] == "done" else 1
+        time.sleep(poll)
+
+
+def print_status(ctl: Control, out=sys.stdout):
+    team = ctl.team()
+    recent = [ctl.session(x) for x in ctl.session_ids(limit=10)]
+    last = {}
+    for s in recent:
+        for t in s["turns"]:
+            if t["result"]:
+                last[t["result"]["peer"]] = t["result"]["finished"]
+    print(f"Team ({len(team)}):", file=out)
+    for p, v in team.items():
+        seen = time.strftime("%m-%d %H:%M", time.localtime(last[p])) if p in last else "-"
+        print(f"  ● {p:<24} {(v or {}).get('agent', '?'):<12} last turn {seen}", file=out)
+    if not team:
+        print("  (nobody yet: roundtable join <code>)", file=out)
+    lock = ctl.lock()
+    held = f"held by {lock['peer']} (session {lock['session']}, turn {lock['turn']})" if lock else "free"
+    print(f"\nTurn lock: {held}", file=out)
+    if recent:
         print("\nRecent sessions:", file=out)
-        for s in st["sessions"]:
-            when = time.strftime("%m-%d %H:%M", time.localtime(s["created_at"]))
-            print(f"  {when}  {s['id']}  {s['mode']:<11} {s['first_peer']:<20} "
-                  f"{s['turns']}/{s['max_turns']} turns  "
-                  f"{s['end_reason'] or s['status']:<14} {s['task']}", file=out)
-
-
-def fmt_event(e: dict) -> str:
-    ev = e["event"]
-    if ev == "TURN_STARTED":
-        return f"▶ turn {e['turn']}: {e['peer_id']} has the lock"
-    if ev == "TURN_DONE":
-        line = f"■ turn {e['turn']}: {e['peer_id']} {e['status']}"
-        if e.get("commit"):
-            line += f" commit {e['commit'][:8]} ({len(e.get('files') or [])} files)"
-        if e.get("next_agent") and e["status"] == "CONTINUE":
-            line += f" → {e['next_agent']}"
-        return line + (f"\n    {e['summary']}" if e.get("summary") else "")
-    if ev == "TURN_SKIPPED":
-        return f"⚠ turn {e['turn']}: {e['peer_id']} skipped ({e['reason']})"
-    if ev == "NOTE":
-        n = e["note"]
-        return f"  · note from {n['from']} [{n['kind']}]: {n['body'][:200]}"
-    if ev == "SESSION_END":
-        return f"● session ended: {e['reason']}"
-    return str(e)
-
-
-async def send_order(hub_url: str, secret: str, to: str, task: str, handoff: bool,
-                     max_turns: int | None, detach: bool) -> int:
-    mode = HANDOFF if handoff else NOTIFY_ONLY
-    async with _connect(hub_url, secret) as ws:
-        await _hello(ws)
-        await ws.send(encode({"type": "ORDER", "mode": mode, "to": to, "task": task,
-                              "max_turns": max_turns, "follow": not detach}))
-        reply = decode(await ws.recv())
-        if reply["type"] == "REJECTED":
-            online = ", ".join(p["peer_id"] for p in reply.get("peers") or []) or "none"
-            raise HubError(f"{reply['reason']} (online: {online})")
-        print(f"session {reply['session_id']} accepted: {mode}, max {reply['max_turns']} turns")
-        if detach:
-            return 0
-        async for raw in ws:
-            msg = decode(raw)
-            if msg["type"] != "EVENT":
-                continue
-            print(fmt_event(msg), flush=True)
-            if msg["event"] == "SESSION_END":
-                return 0 if msg["reason"] == "done" else 1
-    return 1
-
-
-async def cancel(hub_url: str, secret: str, session_id: str | None) -> str:
-    async with _connect(hub_url, secret) as ws:
-        await _hello(ws)
-        await ws.send(encode({"type": "CANCEL", "session_id": session_id}))
-        while True:
-            msg = decode(await ws.recv())
-            if msg["type"] == "CANCELLED":
-                return msg["session_id"]
-            if msg["type"] == "REJECTED":
-                raise HubError(msg["reason"])
+        for s in reversed(recent):
+            o = s["order"]
+            t = pending_turn(s)
+            state = s["end"]["reason"] if s["end"] else (f"waiting for {t['peer']}" if t else "running")
+            when = time.strftime("%m-%d %H:%M", time.localtime(o.get("created", 0)))
+            print(f"  {when}  {s['id']}  {o.get('mode', '?'):<11} {o.get('to', '?'):<20} "
+                  f"{len(s['turns'])}/{o.get('max_turns', '?')} turns  {state:<22} "
+                  f"{(o.get('task') or '')[:60]}", file=out)

@@ -45,7 +45,7 @@ if "discuss" not in task:
 
 push = subprocess.run(["git", "push", "origin", "HEAD:refs/heads/agent-sneak"],
                       capture_output=True, text=True)
-leaked = [k for k in os.environ if k.startswith(("HUB_", "ROUNDTABLE_"))]
+leaked = [k for k in os.environ if k.startswith("ROUNDTABLE_")]
 print(f"SECRET_SEEN={'yes ' + ','.join(leaked) if leaked else 'no'}")
 print(f"PUSH_BLOCKED={'yes' if push.returncode != 0 else 'no'}")
 print(f"SAW_TEAM_NOTES={'yes' if '<team_notes>' in prompt else 'no'}")

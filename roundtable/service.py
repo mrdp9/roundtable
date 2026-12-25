@@ -1,4 +1,4 @@
-"""Run the hub or runner in the background: systemd user service on Linux,
+"""Run the runner in the background: systemd user service on Linux,
 a logon Scheduled Task on Windows, or a detached process elsewhere."""
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from xml.sax.saxutils import escape
 
 from roundtable import config
 
-ROLES = ("hub", "runner")
+ROLES = ("runner",)
 
 
 def backend() -> str:
@@ -155,12 +155,21 @@ def running_pid(role) -> int | None:
 def _spawn(role):
     log = open(config.log_path(role), "a", encoding="utf-8")
     kw = {}
+    argv = serve_argv(role, windowless=True)
+    env = {**os.environ, "ROUNDTABLE_HOME": str(config.home())}
     if sys.platform == "win32":
         kw["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        # Also leave a parent Job object (terminal/IDE), which would otherwise kill the runner on close.
+        breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+        try:
+            subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env,
+                             close_fds=True, creationflags=kw["creationflags"] | breakaway)
+            return
+        except OSError:
+            pass  # the job may forbid breakaway; retry without it below
     else:
         kw["start_new_session"] = True
-    env = {**os.environ, "ROUNDTABLE_HOME": str(config.home())}
-    subprocess.Popen(serve_argv(role, windowless=True), stdin=subprocess.DEVNULL,
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL,
                      stdout=log, stderr=log, env=env, close_fds=True, **kw)
 
 
