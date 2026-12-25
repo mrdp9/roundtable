@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""Roundtable Event Hub.
+
+A WebSocket server that connects agent sidecars (runner.py) and order
+clients (order.py). It holds the single global turn lock, routes HANDOFF
+sessions between peers, enforces the loop guardrails (STATUS:DONE and a hard
+MAX_TURNS ceiling), relays TEAM_NOTEs, and persists sessions, turns and notes
+in SQLite so history survives restarts.
+
+The hub never talks to an LLM and never touches git.
+
+    HUB_SECRET=... python hub.py --host 100.x.y.z --port 8765 --db roundtable.db
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hmac
+import logging
+import os
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass, field
+from http import HTTPStatus
+
+from websockets.asyncio.server import ServerConnection, serve
+from websockets.exceptions import ConnectionClosed
+
+from protocol import (
+    DONE,
+    ERROR,
+    HANDOFF,
+    MODES,
+    NOTIFY_ONLY,
+    PEER_ID_RE,
+    PROTOCOL_VERSION,
+    decode,
+    encode,
+)
+
+log = logging.getLogger("hub")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions (
+    id          TEXT PRIMARY KEY,
+    mode        TEXT NOT NULL,
+    task        TEXT NOT NULL,
+    first_peer  TEXT NOT NULL,
+    max_turns   INTEGER NOT NULL,
+    status      TEXT NOT NULL,          -- running | ended
+    end_reason  TEXT,
+    created_at  REAL NOT NULL,
+    ended_at    REAL
+);
+CREATE TABLE IF NOT EXISTS turns (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  TEXT NOT NULL REFERENCES sessions(id),
+    n           INTEGER NOT NULL,
+    peer_id     TEXT NOT NULL,
+    status      TEXT NOT NULL,          -- running | CONTINUE | DONE | ERROR | TIMEOUT | LOST
+    next_agent  TEXT,
+    summary     TEXT,
+    output_tail TEXT,
+    commit_sha  TEXT,
+    files       TEXT,
+    started_at  REAL NOT NULL,
+    ended_at    REAL
+);
+CREATE TABLE IF NOT EXISTS notes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          REAL NOT NULL,
+    kind        TEXT NOT NULL,          -- STARTED | DONE | INFO
+    from_peer   TEXT NOT NULL,
+    session_id  TEXT,
+    turn        INTEGER,
+    body        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS turns_by_session ON turns(session_id, n);
+"""
+
+
+class Store:
+    """SQLite persistence. All calls happen on the event-loop thread."""
+
+    def __init__(self, path: str):
+        self.db = sqlite3.connect(path, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.executescript(SCHEMA)
+        now = time.time()
+        # Anything still "running" belongs to a previous hub process.
+        self.db.execute(
+            "UPDATE turns SET status='LOST', ended_at=? WHERE status='running'", (now,)
+        )
+        self.db.execute(
+            "UPDATE sessions SET status='ended', end_reason='hub_restart', ended_at=? "
+            "WHERE status='running'",
+            (now,),
+        )
+
+    def new_session(self, sid, mode, task, first_peer, max_turns):
+        self.db.execute(
+            "INSERT INTO sessions VALUES (?,?,?,?,?,'running',NULL,?,NULL)",
+            (sid, mode, task, first_peer, max_turns, time.time()),
+        )
+
+    def end_session(self, sid, reason):
+        self.db.execute(
+            "UPDATE sessions SET status='ended', end_reason=?, ended_at=? WHERE id=?",
+            (reason, time.time(), sid),
+        )
+
+    def start_turn(self, sid, n, peer_id) -> int:
+        cur = self.db.execute(
+            "INSERT INTO turns (session_id, n, peer_id, status, started_at) "
+            "VALUES (?,?,?,'running',?)",
+            (sid, n, peer_id, time.time()),
+        )
+        return cur.lastrowid
+
+    def finish_turn(self, turn_id, status, result: dict | None = None):
+        r = result or {}
+        self.db.execute(
+            "UPDATE turns SET status=?, next_agent=?, summary=?, output_tail=?, "
+            "commit_sha=?, files=?, ended_at=? WHERE id=?",
+            (
+                status,
+                r.get("next_agent"),
+                r.get("summary"),
+                r.get("output_tail"),
+                r.get("commit"),
+                "\n".join(r.get("files") or []),
+                time.time(),
+                turn_id,
+            ),
+        )
+
+    def transcript(self, sid, limit) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT n, peer_id, status, summary, output_tail, commit_sha FROM turns "
+            "WHERE session_id=? AND status!='running' ORDER BY n DESC LIMIT ?",
+            (sid, limit),
+        ).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    def add_note(self, kind, from_peer, session_id, turn, body) -> dict:
+        ts = time.time()
+        cur = self.db.execute(
+            "INSERT INTO notes (ts, kind, from_peer, session_id, turn, body) "
+            "VALUES (?,?,?,?,?,?)",
+            (ts, kind, from_peer, session_id, turn, body),
+        )
+        return {
+            "id": cur.lastrowid, "ts": ts, "kind": kind, "from": from_peer,
+            "session_id": session_id, "turn": turn, "body": body,
+        }
+
+    def notes_after(self, note_id, limit=200) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT id, ts, kind, from_peer AS 'from', session_id, turn, body FROM notes "
+            "WHERE id>? ORDER BY id LIMIT ?",
+            (note_id, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def recent_sessions(self, limit=10) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT s.id, s.mode, s.first_peer, s.status, s.end_reason, s.max_turns, "
+            "s.created_at, substr(s.task,1,80) AS task, "
+            "(SELECT COUNT(*) FROM turns t WHERE t.session_id=s.id) AS turns "
+            "FROM sessions s ORDER BY s.created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+@dataclass
+class Peer:
+    peer_id: str
+    agent: str
+    ws: ServerConnection
+    # Future resolved by this peer's TURN_DONE for the turn it holds, if any.
+    pending: tuple[str, int, asyncio.Future] | None = None
+
+
+@dataclass
+class Session:
+    id: str
+    mode: str
+    task: str
+    first_peer: str
+    max_turns: int
+    watchers: set = field(default_factory=set)
+
+
+class Hub:
+    def __init__(self, secret: str, store: Store, max_turns: int, turn_timeout: float,
+                 transcript_turns: int):
+        self.secret = secret.encode()
+        self.store = store
+        self.max_turns_ceiling = max_turns
+        self.turn_timeout = turn_timeout
+        self.transcript_turns = transcript_turns
+        self.peers: dict[str, Peer] = {}
+        self.sessions: dict[str, Session] = {}
+        self.lock = asyncio.Lock()          # the single global turn lock
+        self.lock_holder: dict | None = None
+
+    # ---------------------------------------------------------------- auth
+    def process_request(self, connection, request):
+        header = request.headers.get("Authorization", "")
+        token = header[7:] if header.startswith("Bearer ") else ""
+        if not hmac.compare_digest(token.encode(), self.secret):
+            log.warning("rejected unauthenticated connection from %s", connection.remote_address)
+            return connection.respond(HTTPStatus.UNAUTHORIZED, "unauthorized\n")
+        return None
+
+    # ------------------------------------------------------------ plumbing
+    async def send(self, ws, msg: dict) -> bool:
+        try:
+            await ws.send(encode(msg))
+            return True
+        except ConnectionClosed:
+            return False
+
+    async def emit(self, session: Session, event: str, **data):
+        msg = {"type": "EVENT", "event": event, "session_id": session.id, **data}
+        for ws in list(session.watchers):
+            if not await self.send(ws, msg):
+                session.watchers.discard(ws)
+
+    def roster(self) -> list[dict]:
+        return [{"peer_id": p.peer_id, "agent": p.agent} for p in self.peers.values()]
+
+    # ------------------------------------------------------------- handler
+    async def handler(self, ws: ServerConnection):
+        try:
+            hello = decode(await asyncio.wait_for(ws.recv(), timeout=10))
+        except (asyncio.TimeoutError, ConnectionClosed, ValueError):
+            await ws.close(4000, "expected HELLO")
+            return
+        if hello.get("type") != "HELLO" or hello.get("protocol") != PROTOCOL_VERSION:
+            await ws.close(4000, "bad HELLO or protocol version")
+            return
+        if hello.get("role") == "peer":
+            await self.serve_peer(ws, hello)
+        else:
+            await self.serve_client(ws)
+
+    async def serve_peer(self, ws: ServerConnection, hello: dict):
+        peer_id = str(hello.get("peer_id", ""))
+        if not PEER_ID_RE.match(peer_id):
+            await ws.close(4001, "invalid peer_id")
+            return
+        old = self.peers.get(peer_id)
+        if old is not None:
+            # A reconnect usually beats the old socket's ping timeout: replace it.
+            log.info("peer %s reconnected; dropping its old connection", peer_id)
+            self._fail_pending(old, "LOST")
+            await old.ws.close(4002, "replaced by new connection")
+        peer = Peer(peer_id, str(hello.get("agent", "unknown")), ws)
+        self.peers[peer_id] = peer
+        log.info("peer %s (%s) connected from %s", peer_id, peer.agent, ws.remote_address)
+        await self.send(ws, {"type": "WELCOME", "peers": self.roster()})
+        # Replay notes this peer missed while offline (or while the hub was down).
+        last = int(hello.get("last_note_id") or 0)
+        for note in self.store.notes_after(last):
+            if note["from"] != peer_id:
+                await self.send(ws, {"type": "NOTE", "note": note})
+        try:
+            async for raw in ws:
+                try:
+                    msg = decode(raw)
+                except ValueError:
+                    continue
+                if msg["type"] == "TURN_DONE":
+                    self._on_turn_done(peer, msg)
+                elif msg["type"] == "TEAM_NOTE":
+                    await self._on_note(peer, msg)
+        except ConnectionClosed:
+            pass
+        finally:
+            if self.peers.get(peer_id) is peer:
+                del self.peers[peer_id]
+                self._fail_pending(peer, "LOST")
+                log.info("peer %s disconnected", peer_id)
+
+    def _fail_pending(self, peer: Peer, status: str):
+        if peer.pending and not peer.pending[2].done():
+            peer.pending[2].set_result({"status": status, "summary": "peer disconnected"})
+        peer.pending = None
+
+    def _on_turn_done(self, peer: Peer, msg: dict):
+        if not peer.pending:
+            log.warning("unexpected TURN_DONE from %s", peer.peer_id)
+            return
+        sid, n, fut = peer.pending
+        if msg.get("session_id") != sid or msg.get("turn") != n or fut.done():
+            log.warning("stale TURN_DONE from %s for %s#%s", peer.peer_id,
+                        msg.get("session_id"), msg.get("turn"))
+            return
+        fut.set_result(msg)
+
+    async def _on_note(self, peer: Peer, msg: dict):
+        body = str(msg.get("body", ""))[:4000]
+        kind = str(msg.get("kind", "INFO"))[:16]
+        note = self.store.add_note(kind, peer.peer_id, msg.get("session_id"),
+                                   msg.get("turn"), body)
+        for other in list(self.peers.values()):
+            if other is not peer:
+                await self.send(other.ws, {"type": "NOTE", "note": note})
+        session = self.sessions.get(msg.get("session_id"))
+        if session:
+            await self.emit(session, "NOTE", note=note)
+
+    async def serve_client(self, ws: ServerConnection):
+        await self.send(ws, {"type": "WELCOME", "peers": self.roster()})
+        try:
+            async for raw in ws:
+                try:
+                    msg = decode(raw)
+                except ValueError:
+                    continue
+                if msg["type"] == "ORDER":
+                    await self._on_order(ws, msg)
+                elif msg["type"] == "STATUS":
+                    await self.send(ws, {
+                        "type": "STATUS_REPLY",
+                        "peers": self.roster(),
+                        "lock_holder": self.lock_holder,
+                        "active_sessions": len(self.sessions),
+                        "sessions": self.store.recent_sessions(),
+                    })
+        except ConnectionClosed:
+            pass
+        finally:
+            for s in self.sessions.values():
+                s.watchers.discard(ws)
+
+    async def _on_order(self, ws, msg: dict):
+        mode = msg.get("mode", NOTIFY_ONLY)
+        to = msg.get("to")
+        task = str(msg.get("task", "")).strip()
+        if mode not in MODES or not task:
+            await self.send(ws, {"type": "REJECTED", "reason": "need a mode and a task"})
+            return
+        if to not in self.peers:
+            await self.send(ws, {"type": "REJECTED",
+                                 "reason": f"peer {to!r} is not connected",
+                                 "peers": self.roster()})
+            return
+        requested = int(msg.get("max_turns") or self.max_turns_ceiling)
+        max_turns = 1 if mode == NOTIFY_ONLY else max(1, min(requested, self.max_turns_ceiling))
+        session = Session(uuid.uuid4().hex[:12], mode, task, to, max_turns)
+        if msg.get("follow", True):
+            session.watchers.add(ws)
+        self.sessions[session.id] = session
+        self.store.new_session(session.id, mode, task, to, max_turns)
+        await self.send(ws, {"type": "ACCEPTED", "session_id": session.id,
+                             "max_turns": max_turns, "mode": mode})
+        log.info("session %s: %s -> %s (max %d turns)", session.id, mode, to, max_turns)
+        asyncio.create_task(self.run_session(session))
+
+    # ------------------------------------------------------- session loop
+    async def run_session(self, s: Session):
+        reason = "max_turns"
+        peer_id = s.first_peer
+        try:
+            for n in range(1, s.max_turns + 1):
+                result, status = await self._run_turn(s, n, peer_id)
+                if status in ("TIMEOUT", "LOST", "OFFLINE", ERROR):
+                    reason = f"{status.lower()}:{peer_id}"
+                    break
+                if s.mode == NOTIFY_ONLY:
+                    reason = "done"
+                    break
+                if result.get("status") == DONE:
+                    reason = "done"
+                    break
+                nxt = result.get("next_agent")
+                if not nxt:
+                    reason = "no_next_agent"
+                    break
+                peer_id = nxt
+        except Exception:
+            log.exception("session %s crashed", s.id)
+            reason = "hub_error"
+        self.store.end_session(s.id, reason)
+        log.info("session %s ended: %s", s.id, reason)
+        await self.emit(s, "SESSION_END", reason=reason)
+        self.sessions.pop(s.id, None)
+
+    async def _run_turn(self, s: Session, n: int, peer_id: str) -> tuple[dict, str]:
+        async with self.lock:
+            peer = self.peers.get(peer_id)
+            if peer is None:
+                await self.emit(s, "TURN_SKIPPED", turn=n, peer_id=peer_id,
+                                reason="peer offline or unknown")
+                return {}, "OFFLINE"
+            fut = asyncio.get_running_loop().create_future()
+            peer.pending = (s.id, n, fut)
+            turn_id = self.store.start_turn(s.id, n, peer_id)
+            self.lock_holder = {"peer_id": peer_id, "session_id": s.id, "turn": n,
+                                "since": time.time()}
+            turn_msg = {
+                "type": "TURN",
+                "session_id": s.id,
+                "turn": n,
+                "max_turns": s.max_turns,
+                "mode": s.mode,
+                "task": s.task,
+                "peers": self.roster(),
+                "transcript": self.store.transcript(s.id, self.transcript_turns),
+            }
+            await self.emit(s, "TURN_STARTED", turn=n, peer_id=peer_id)
+            try:
+                if not await self.send(peer.ws, turn_msg):
+                    result, status = {}, "LOST"
+                else:
+                    try:
+                        result = await asyncio.wait_for(fut, timeout=self.turn_timeout)
+                        status = result.get("status") or ERROR
+                    except asyncio.TimeoutError:
+                        result, status = {}, "TIMEOUT"
+                        # The runner must kill the agent and skip its push.
+                        await self.send(peer.ws, {"type": "CANCEL", "session_id": s.id, "turn": n})
+            finally:
+                peer.pending = None
+                self.lock_holder = None
+            self.store.finish_turn(turn_id, status, result)
+        await self.emit(s, "TURN_DONE", turn=n, peer_id=peer_id, status=status,
+                        next_agent=result.get("next_agent"), summary=result.get("summary"),
+                        commit=result.get("commit"), files=result.get("files"))
+        return result, status
+
+
+async def main():
+    ap = argparse.ArgumentParser(description="Roundtable event hub")
+    ap.add_argument("--host", default=os.environ.get("HUB_BIND", "127.0.0.1"),
+                    help="bind address; use your Tailscale IP, not 0.0.0.0 on a public host")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("HUB_PORT", "8765")))
+    ap.add_argument("--db", default=os.environ.get("HUB_DB", "roundtable.db"))
+    ap.add_argument("--max-turns", type=int, default=int(os.environ.get("MAX_TURNS", "12")),
+                    help="hard ceiling on turns per HANDOFF session")
+    ap.add_argument("--turn-timeout", type=float,
+                    default=float(os.environ.get("TURN_TIMEOUT", "1800")),
+                    help="seconds a peer may hold the lock for one turn")
+    ap.add_argument("--transcript-turns", type=int, default=6,
+                    help="how many earlier turns of the session to send with each TURN")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+
+    secret = os.environ.get("HUB_SECRET", "")
+    if len(secret) < 16:
+        raise SystemExit("set HUB_SECRET to a random string of at least 16 characters")
+
+    hub = Hub(secret, Store(args.db), args.max_turns, args.turn_timeout, args.transcript_turns)
+    async with serve(hub.handler, args.host, args.port, process_request=hub.process_request,
+                     ping_interval=20, ping_timeout=20, max_size=8 * 2**20):
+        log.info("hub listening on ws://%s:%d (db=%s)", args.host, args.port, args.db)
+        await asyncio.Future()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
