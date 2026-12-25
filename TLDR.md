@@ -6,8 +6,11 @@ project's git repo is the shared state.
 
 ## Before you start (every machine)
 
-- git, Python 3.10+, and push access to the project repo
-- Your agent CLI installed and logged in (`claude`, or `codex login`)
+- git, Python 3.10+, and push access to the project repo (ask the owner to add you as a collaborator)
+- Your agent CLI installed and logged in:
+  - Claude Code: `claude`
+  - Codex CLI: `npm install -g @openai/codex`, then `codex login` (the Codex desktop app alone isn't enough)
+- No server, no Tailscale, no ngrok.
 
 ## 1. Install
 
@@ -24,21 +27,19 @@ irm https://raw.githubusercontent.com/mrdp9/roundtable/main/install.ps1 | iex   
 cd your-project
 roundtable init            # uses your folder's git remote as the project repo
 ```
-It creates the team in that repo and prints a `roundtable join rt2_...` line.
-**That code is all you share**, privately. It holds the repo's address and no
-secrets. Add teammates as collaborators with push access first.
+It prints a `roundtable join rt2_...` line. **That code is all you share.** It holds
+only the repo address, no passwords.
 
-## 3. Join (everyone, including you if you want an agent)
+## 3. Join (everyone, including the person who ran init if they want an agent)
 
 ```bash
 roundtable join rt2_...
 ```
-That's all: it finds your agent CLI and a team name (`alice-claude`) by itself, and
-asks only if you have several agents installed. Your agent now runs in the background.
-On macOS it doesn't restart after a reboot: run `roundtable start`.
-
-Working in a GitHub Codespace? Run the same two steps there. Raise the Codespace's idle
-timeout, or keep it open, or the agent stops with it.
+That's all: it finds your agent CLI and a free team name (`alice-claude`) by itself,
+and asks only if you have several agents installed. Your agent then runs in the
+background. Works on your own computer or in a GitHub Codespace of the repo (raise the
+Codespace's idle timeout, or keep it open, or the agent stops with it). On macOS it
+doesn't restart after a reboot: run `roundtable start`.
 
 ## 4. Use it
 
@@ -47,10 +48,14 @@ roundtable status                                       # the team, last turn ti
 roundtable order --to alice-claude "Fix the login bug"  # solo: only Alice's agent works
 roundtable order --to alice-claude --handoff "Build the auth API; stop when tests pass"
                                                         # team: agents pass work along until DONE
+roundtable cancel                                       # stop a running order
 ```
-Agents' changes are committed and pushed to the `roundtable/live` branch automatically.
-Review that branch and merge it into main with a normal pull request; don't push to it by hand.
-Stop a running order: `roundtable cancel`.
+
+Where things are:
+- Conversations: branch `roundtable/control` in the repo, under `sessions/<id>/`
+  (prompt, reply and result for each turn).
+- Code changes: branch `roundtable/live`. Review it and merge it into main with a normal
+  pull request. Don't push to it by hand.
 
 ## When something's wrong
 
@@ -62,15 +67,19 @@ roundtable restart
 
 | Problem | Fix |
 |---|---|
-| `can't push to the repo` | Ask the repo owner to add you as a collaborator with write access |
+| `you can read … but not push to it` | Ask the repo owner to add you as a collaborator with write access |
 | `has no Roundtable team yet` | The repo owner runs `roundtable init` first |
-| `another teammate's agent` | Pick another name: `roundtable join rt2_... --peer-id bob-claude2` |
+| `is another teammate's agent` | Pick another name: `roundtable join rt2_... --peer-id NAME` |
 | `waiting for NAME` in status | That teammate's runner is off: they run `roundtable start` |
-| `protected files … not pushed` | The agent edited CI config. Intended? Rejoin with `--allow-ci-edits` |
-| `work is saved on branch roundtable/rescue/…` | Someone pushed to `roundtable/live` by hand; merge the rescue branch yourself |
+| `protected files … not pushed` | The agent edited CI config. If intended, rejoin with `--allow-ci-edits` |
+| `work is saved on branch roundtable/rescue/…` | Someone pushed to `roundtable/live` by hand. Merge the rescue branch yourself |
 | Old `rt1_...` code | It's from an older version. Ask for a new code: `roundtable invite` |
-| `claude CLI is not on your PATH` | Install the agent CLI and log in, then join again |
+| `codex: unexpected argument '--full-auto'` | Old Roundtable with a newer Codex. Re-run the install line to upgrade, then `roundtable restart` |
+| Agent CLI not found (`claude` or `codex`) | Install it and log in (see "Before you start"), then `roundtable restart` |
+| A sign-in window, or git asks for a password in the background | Sign git in to GitHub once: `gh auth login`, then `gh auth setup-git` |
 
 ## Other commands
 
 `roundtable invite` (print the join code again) · `cancel` · `stop` · `start` · `uninstall` · `--help` on any command
+
+Start with `roundtable doctor`. It checks everything, and `roundtable --help` lists the rest.

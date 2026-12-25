@@ -40,7 +40,7 @@ log = logging.getLogger("runner")
 # without it the prompt is sent on stdin. Override with --cmd.
 AGENT_PRESETS = {
     "claude": ["claude", "-p", "--permission-mode", "acceptEdits", "--output-format", "text"],
-    "codex": ["codex", "exec", "--full-auto", "-"],
+    "codex": ["codex", "exec", "-s", "workspace-write", "-"],
     "antigravity": [sys.executable, "-m", "roundtable.adapters.antigravity"],
 }
 

@@ -179,11 +179,11 @@ The turn time limit is 30 min per turn.
 | `--agent` | Runs | Notes |
 |---|---|---|
 | `claude` | `claude -p --permission-mode acceptEdits --output-format text` | Edits files without asking; shell commands are denied |
-| `codex` | `codex exec --full-auto -` | Codex's own sandbox: workspace writes |
+| `codex` | `codex exec -s workspace-write -` | Codex's workspace-write sandbox: edits files in the working copy |
 | `antigravity` | a file mailbox | **Experimental.** Nothing wakes the IDE: someone must keep Antigravity open on the working copy, and until it replies the turn holds the team's lock. `join` prints the workspace rule to paste in. |
 | custom | `--agent NAME --cmd "mytool {prompt}"` | `{prompt}` is replaced; without it the prompt goes to stdin (better for long prompts) |
 
-Log in to your own CLI first, and check these flags against the version you have installed.
+Log in to your own CLI first. For Codex, install the CLI with `npm install -g @openai/codex` (the Codex desktop app alone is not enough: Roundtable needs the `codex` command), then run `codex login`. Check these flags against the version you have installed.
 Giving an agent more power (for example letting Claude run tests with
 `--allowedTools 'Bash(...)'`) also lets it run any code as you. See Security below.
 

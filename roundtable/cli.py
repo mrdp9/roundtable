@@ -254,6 +254,8 @@ def cmd_join(a):
     elif len(found) == 1:
         agent = found[0]
         ok(f"Found the {agent} CLI on this machine: using it")
+    elif len(found) > 1 and not interactive():
+        fail(f"several agent CLIs are installed ({', '.join(found)}): choose one with --agent, e.g. --agent {found[1]}")
     else:
         agent = ask("Which agent runs on this machine?", default=found[0] if found else None,
                     choices=["claude", "codex", "antigravity"])
