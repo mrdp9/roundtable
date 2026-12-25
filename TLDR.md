@@ -75,6 +75,7 @@ roundtable restart
 | `work is saved on branch roundtable/rescue/…` | Someone pushed to `roundtable/live` by hand. Merge the rescue branch yourself |
 | Old `rt1_...` code | It's from an older version. Ask for a new code: `roundtable invite` |
 | `codex: unexpected argument '--full-auto'` | Old Roundtable with a newer Codex. Re-run the install line to upgrade, then `roundtable restart` |
+| Codex says Python (or another tool) "is not available" on Windows | Codex's Windows sandbox can't run programs installed inside your user folder (`AppData`), which is where Python usually goes. Install the tool for all users, into `Program Files` (for Python: tick "Install for all users" in the installer). Tools already there, like Node.js and Git, work. |
 | Agent CLI not found (`claude` or `codex`) | Install it and log in (see "Before you start"), then `roundtable restart` |
 | A sign-in window, or git asks for a password in the background | Sign git in to GitHub once: `gh auth login`, then `gh auth setup-git` |
 
