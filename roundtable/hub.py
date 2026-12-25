@@ -163,6 +163,9 @@ class Store:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def max_note_id(self) -> int:
+        return self.db.execute("SELECT COALESCE(MAX(id), 0) FROM notes").fetchone()[0]
+
     def recent_sessions(self, limit=10) -> list[dict]:
         rows = self.db.execute(
             "SELECT s.id, s.mode, s.first_peer, s.status, s.end_reason, s.max_turns, "
@@ -195,9 +198,13 @@ class Session:
 
 
 class Hub:
-    def __init__(self, secret: str, store: Store, max_turns: int, turn_timeout: float,
-                 transcript_turns: int):
+    def __init__(self, secret: str, order_secret: str, store: Store, max_turns: int,
+                 turn_timeout: float, transcript_turns: int):
+        # Two tokens: runners hold `secret`, which cannot give orders; people who give
+        # orders hold `order_secret`. A machine that only runs an agent never needs the
+        # order token, so a hijacked agent there cannot command the rest of the team.
         self.secret = secret.encode()
+        self.order_secret = order_secret.encode()
         self.store = store
         self.max_turns_ceiling = max_turns
         self.turn_timeout = turn_timeout
@@ -210,8 +217,12 @@ class Hub:
     # ---------------------------------------------------------------- auth
     def process_request(self, connection, request):
         header = request.headers.get("Authorization", "")
-        token = header[7:] if header.startswith("Bearer ") else ""
-        if not hmac.compare_digest(token.encode(), self.secret):
+        token = (header[7:] if header.startswith("Bearer ") else "").encode()
+        if hmac.compare_digest(token, self.order_secret):
+            connection.rt_can_order = True
+        elif hmac.compare_digest(token, self.secret):
+            connection.rt_can_order = False
+        else:
             log.warning("rejected unauthenticated connection from %s", connection.remote_address)
             return connection.respond(HTTPStatus.UNAUTHORIZED, "unauthorized\n")
         return None
@@ -270,7 +281,8 @@ class Hub:
         log.info("peer %s (%s) connected from %s", peer_id, peer.agent, ws.remote_address)
         await self.send(ws, {"type": "WELCOME", "peers": self.roster()})
         # Replay notes this peer missed while offline (or while the hub was down).
-        last = int(hello.get("last_note_id") or 0)
+        # A brand-new peer starts from the newest notes, not the oldest.
+        last = int(hello.get("last_note_id") or 0) or max(0, self.store.max_note_id() - 30)
         for note in self.store.notes_after(last):
             if note["from"] != peer_id:
                 await self.send(ws, {"type": "NOTE", "note": note})
@@ -329,6 +341,11 @@ class Hub:
                 except ValueError:
                     continue
                 if msg["type"] == "ORDER":
+                    if not getattr(ws, "rt_can_order", False):
+                        await self.send(ws, {"type": "REJECTED", "reason":
+                                             "this machine's token can't give orders "
+                                             "(it joined with a runner-only invite)"})
+                        continue
                     await self._on_order(ws, msg)
                 elif msg["type"] == "STATUS":
                     await self.send(ws, {
@@ -441,11 +458,11 @@ class Hub:
         return result, status
 
 
-async def serve(secret: str, host: str, port: int, db: str, max_turns: int = 12,
-                turn_timeout: float = 1800, transcript_turns: int = 6):
-    if len(secret) < 16:
-        raise SystemExit("hub secret must be at least 16 characters")
-    hub = Hub(secret, Store(db), max_turns, turn_timeout, transcript_turns)
+async def serve(secret: str, order_secret: str, host: str, port: int, db: str,
+                max_turns: int = 12, turn_timeout: float = 1800, transcript_turns: int = 6):
+    if len(secret) < 16 or len(order_secret) < 16 or secret == order_secret:
+        raise SystemExit("hub needs two different tokens of at least 16 characters")
+    hub = Hub(secret, order_secret, Store(db), max_turns, turn_timeout, transcript_turns)
     async with ws_serve(hub.handler, host, port, process_request=hub.process_request,
                         ping_interval=20, ping_timeout=20, max_size=8 * 2**20):
         log.info("hub listening on ws://%s:%d (db=%s)", host, port, db)

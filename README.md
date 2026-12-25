@@ -92,15 +92,23 @@ Log in to your own CLI first. Check the flags against the version you have insta
 
 ## Security
 
-* The hub accepts only connections presenting the team secret. The secret travels inside
-  the invite code, so share invites privately. Config is readable by your user only.
-* Before starting your agent, the runner removes the hub secret, the SSH agent and git
-  tokens from its environment. It also disables git credential helpers and installs a
-  `pre-push` hook, so the agent can't push by itself.
-* **This is a guard against mistakes, not a sandbox.** The agent runs as your user and
-  could still read `~/.ssh`. For real isolation, run the agent CLI as a separate OS user
-  or in a container.
-* The hub refuses a second machine that claims a name already online.
+* **Two tokens.** Runners connect with a *runner token*, which can't give orders.
+  Giving orders needs the *order token*. A normal invite carries both. For a machine
+  that should only run an agent, use `roundtable hub invite --runner-only`: if that
+  agent is hijacked (for example by a malicious file it reads), it can't command the team.
+  Share invites privately.
+* **Agents can't use git to run code on the runner.** The runner's own git calls ignore
+  hooks and fsmonitor settings an agent may have planted. If the agent edits `.git/config`
+  during its turn, the runner restores it and rejects that turn's changes.
+* **Agents can't push.** The runner removes hub tokens, the SSH agent and git tokens
+  from the agent's environment, turns off git credential helpers, and installs a `pre-push` hook.
+* **Teammates' messages aren't instructions.** Notes and earlier turns go into the
+  prompt inside fenced blocks, marked as information. Only the task is an instruction.
+* **Limits.** On a machine where you also give orders, your agent runs as your user and
+  could read your config file (and `~/.ssh`). For real isolation, run the agent as a
+  separate OS user, VM or container, and join it with a runner-only invite.
+* Traffic is plain `ws://`, so run the hub on Tailscale, which encrypts it. `hub init`
+  warns if the address isn't a Tailscale one.
 
 ## Where things live
 

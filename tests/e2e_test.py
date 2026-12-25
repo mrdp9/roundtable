@@ -15,7 +15,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PY = sys.executable
-SECRET = "test-secret-0123456789abcdef"
+SECRET = "test-secret-0123456789abcdef"      # runner token: cannot give orders
+ORDER = "test-order-token-0123456789abc"     # order token
 
 
 def free_port():
@@ -33,7 +34,7 @@ RT = [PY, "-m", "roundtable"]
 
 
 def order(hub, *args, check=True):
-    env = {**os.environ, "HUB_SECRET": SECRET}
+    env = {**os.environ, "ROUNDTABLE_TOKEN": ORDER}
     cmd, rest = (["status"], []) if args[0] == "--status" else (["order"], list(args))
     p = subprocess.run([*RT, *cmd, "--hub", hub, *rest], env=env,
                        capture_output=True, text=True, encoding="utf-8", timeout=120, cwd=ROOT)
@@ -48,7 +49,8 @@ class Procs:
         self.items = []
 
     def start(self, name, argv, log_dir):
-        env = {**os.environ, "HUB_SECRET": SECRET, "PYTHONUNBUFFERED": "1"}
+        env = {**os.environ, "HUB_SECRET": SECRET, "HUB_ORDER_SECRET": ORDER,
+               "PYTHONUNBUFFERED": "1"}
         log = open(log_dir / f"{name}.log", "w", encoding="utf-8")
         p = subprocess.Popen(argv, env=env, stdout=log, stderr=subprocess.STDOUT, cwd=ROOT)
         self.items.append((name, p))
@@ -114,10 +116,17 @@ def main():
 
         # 1. Bad secret is refused at the handshake.
         bad = subprocess.run([*RT, "status", "--hub", hub_url],
-                             env={**os.environ, "HUB_SECRET": "wrong-secret-xxxxxxxx"},
+                             env={**os.environ, "ROUNDTABLE_TOKEN": "wrong-secret-xxxxxxxx"},
                              capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
         assert bad.returncode != 0 and "rejected the secret" in bad.stderr, bad.stderr
         print("ok  bad secret rejected")
+
+        # 1a. The runner token (what an agent could steal from its machine) can't give orders.
+        p = subprocess.run([*RT, "order", "--hub", hub_url, "--to", "beta", "do evil"],
+                           env={**os.environ, "ROUNDTABLE_TOKEN": SECRET},
+                           capture_output=True, text=True, encoding="utf-8", cwd=ROOT)
+        assert p.returncode != 0 and "can't give orders" in p.stderr, p.stderr
+        print("ok  runner token is refused for orders")
 
         # 1b. A second install claiming an online name is refused, and says why.
         imposter = runner("alpha", "beta", home="imposter")
@@ -162,6 +171,13 @@ def main():
         assert all("PUSH_BLOCKED=yes" in t for t in tails)
         assert "agent-sneak" not in git("--git-dir", str(remote), "branch")
         print("ok  agent never saw HUB_SECRET and could not push by itself")
+
+        # 6b. A hijacked agent plants git config; the runner must not run it.
+        out = order(hub_url, "--to", "beta", "plant-fsmonitor now", check=False).stdout
+        assert "session ended: error:beta" in out, out
+        assert not (tmp / "PWNED-beta").exists(), "runner executed agent-planted fsmonitor"
+        assert "fsmonitor" not in (tmp / "beta" / ".git" / "config").read_text()
+        print("ok  agent-planted git config was not executed, was reverted, and the turn was rejected")
 
         # 7. Hub restart: history survives, runners reconnect, the note reaches alpha's prompt.
         procs.items[0][1].kill()

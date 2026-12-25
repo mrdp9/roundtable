@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import atexit
 import getpass
+import ipaddress
 import logging
 import os
 import re
@@ -109,7 +110,7 @@ def run_async(coro):
 def hub_creds(args, cfg) -> tuple[str, str]:
     client = cfg.get("client", {})
     url = getattr(args, "hub", None) or os.environ.get("HUB_URL") or client.get("hub_url")
-    secret = os.environ.get("HUB_SECRET") or client.get("secret")
+    secret = os.environ.get("ROUNDTABLE_TOKEN") or client.get("secret")
     if not url or not secret:
         fail("this machine is not set up yet.\n"
              "  Start a hub:      roundtable hub init\n"
@@ -158,16 +159,32 @@ def start_service(role: str, no_service: bool) -> str:
     return kind
 
 
-def invite_text(cfg) -> str:
+def invite_text(cfg, runner_only=False) -> str:
     hub = cfg["hub"]
     code = invite.encode(f"ws://{hub['bind']}:{hub['port']}", hub["secret"],
-                         hub["project_repo"], hub["branch"])
+                         hub["project_repo"], hub["branch"],
+                         order_token=None if runner_only else hub["order_secret"])
     raw = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main"
+    kind = ("Runner-only invite: the machine runs an agent but cannot give orders."
+            if runner_only else "Invite your team.")
+    tip = ("" if runner_only else
+           "\n  For a dedicated agent machine (safer: a hijacked agent there can't command\n"
+           "  the team), use a runner-only invite:  roundtable hub invite --runner-only\n")
     return (
-        f"Invite your team. Send this privately: the code contains the hub secret.\n\n"
+        f"{kind} Send it privately: the code contains hub tokens.\n\n"
         f"  1. Install   curl -fsSL {raw}/install.sh | bash\n"
         f"               Windows: irm {raw}/install.ps1 | iex\n"
-        f"  2. Join      roundtable join {code}\n")
+        f"  2. Join      roundtable join {code}\n{tip}")
+
+
+def is_private_link(ip: str) -> bool:
+    """Loopback or Tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48): traffic is local or encrypted."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return addr.is_loopback or addr in ipaddress.ip_network("100.64.0.0/10") \
+        or addr in ipaddress.ip_network("fd7a:115c:a1e0::/48")
 
 
 # ------------------------------------------------------------------ hub
@@ -177,7 +194,12 @@ def cmd_hub_init(a):
     origin = git("remote", "get-url", "origin").stdout.strip() or None
     repo = a.repo or hub.get("project_repo") or ask(
         "Shared project repo your team's agents will push to", default=origin)
-    bind = a.bind or hub.get("bind") or tailscale_ip()
+    # A saved 127.0.0.1 was only a fallback: prefer Tailscale once it is up.
+    saved = hub.get("bind") if hub.get("bind") != "127.0.0.1" else None
+    bind = a.bind or saved or tailscale_ip()
+    if bind and not is_private_link(bind):
+        warn(f"{bind} is not a Tailscale address: hub tokens and tasks will cross the network "
+             "unencrypted (ws://). Use a Tailscale IP unless this network is trusted.")
     if not bind:
         warn("Tailscale is not installed or not up, so the hub will only accept connections "
              "from this machine.\n  Install it (https://tailscale.com/download), then rerun "
@@ -191,7 +213,8 @@ def cmd_hub_init(a):
         "max_turns": a.max_turns or hub.get("max_turns") or 12,
         "turn_timeout": hub.get("turn_timeout", 1800),
         "db": hub.get("db") or str(config.home() / "hub.db"),
-        "secret": hub.get("secret") or secrets.token_urlsafe(32),
+        "secret": hub.get("secret") or secrets.token_urlsafe(32),          # runners
+        "order_secret": hub.get("order_secret") or secrets.token_urlsafe(32),  # giving orders
     })
     try:
         invite.encode(f"ws://{bind}:{hub['port']}", hub["secret"], repo, hub["branch"])
@@ -200,11 +223,11 @@ def cmd_hub_init(a):
     cfg["hub"] = hub
     url = f"ws://{bind}:{hub['port']}"
     if not cfg.get("client") or a.force_client:
-        cfg["client"] = {"hub_url": url, "secret": hub["secret"]}
+        cfg["client"] = {"hub_url": url, "secret": hub["order_secret"]}
     config.save(cfg)
 
     kind = start_service("hub", a.no_service)
-    if not wait_until(lambda: try_status(url, hub["secret"])[0] is not None, 20):
+    if not wait_until(lambda: try_status(url, hub["order_secret"])[0] is not None, 20):
         print(tail(config.log_path("hub"), 20), file=sys.stderr)
         fail(f"the hub did not come up. Log: {config.log_path('hub')}")
     ok(f"Hub running on {url} as {service.describe(kind)}")
@@ -218,7 +241,7 @@ def cmd_hub_invite(a):
     cfg = config.load()
     if "hub" not in cfg:
         fail("there is no hub on this machine. Run `roundtable hub init` first.")
-    print(invite_text(cfg))
+    print(invite_text(cfg, runner_only=a.runner_only))
 
 
 def setup_serve_logging(log_file: str | None, name: str):
@@ -235,10 +258,11 @@ def cmd_hub_serve(a):
     from roundtable import hub as hubmod
     cfg = config.load().get("hub", {})
     setup_serve_logging(a.log_file, "hub")
-    secret = os.environ.get("HUB_SECRET") or cfg.get("secret", "")
     try:
         run_async(hubmod.serve(
-            secret=secret, host=a.host or cfg.get("bind", "127.0.0.1"),
+            secret=os.environ.get("HUB_SECRET") or cfg.get("secret", ""),
+            order_secret=os.environ.get("HUB_ORDER_SECRET") or cfg.get("order_secret", ""),
+            host=a.host or cfg.get("bind", "127.0.0.1"),
             port=a.port or cfg.get("port", 8765), db=a.db or cfg.get("db", str(config.home() / "hub.db")),
             max_turns=a.max_turns or cfg.get("max_turns", 12),
             turn_timeout=cfg.get("turn_timeout", 1800)))
@@ -304,7 +328,9 @@ def cmd_join(a):
     cfg["runner"] = {"hub_url": tok["HUB_URL"], "secret": tok["HUB_SECRET"],
                      "branch": tok["HUB_BRANCH"], "peer_id": peer, "agent": agent,
                      "repo_dir": str(workdir), "cmd": a.cmd}
-    cfg["client"] = {"hub_url": tok["HUB_URL"], "secret": tok["HUB_SECRET"]}
+    # Runner-only invites carry no order token: this machine can watch but not command.
+    cfg["client"] = {"hub_url": tok["HUB_URL"],
+                     "secret": tok.get("ORDER_TOKEN") or tok["HUB_SECRET"]}
     config.save(cfg)
 
     kind = start_service("runner", a.no_service)
@@ -321,7 +347,10 @@ def cmd_join(a):
         info(f"Open {workdir} in Antigravity and add the workspace rule shown in "
              "`python -m roundtable.adapters.antigravity --help`.")
     print()
-    info(f"Try it:  roundtable order --to {peer} \"Summarize this repo in README_AGENT.md\"")
+    if tok.get("ORDER_TOKEN"):
+        info(f"Try it:  roundtable order --to {peer} \"Summarize this repo in README_AGENT.md\"")
+    else:
+        info("Runner-only invite: this machine runs your agent; give orders from another machine.")
     info("Team:    roundtable status")
 
 
@@ -526,6 +555,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force-client", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_hub_init)
     p = hsub.add_parser("invite", help="print the invite for teammates again")
+    p.add_argument("--runner-only", action="store_true",
+                   help="invite for a machine that runs an agent but cannot give orders")
     p.set_defaults(func=cmd_hub_invite)
     p = hsub.add_parser("serve", help="run the hub in the foreground (used by the service)")
     p.add_argument("--host"); p.add_argument("--port", type=int); p.add_argument("--db")

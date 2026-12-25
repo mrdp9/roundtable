@@ -24,7 +24,8 @@ irm https://raw.githubusercontent.com/OWNER/roundtable/main/install.ps1 | iex   
 cd your-project
 roundtable hub init
 ```
-It prints an invite with a `roundtable join rt1_...` line. **Send it privately**: it contains the team secret.
+It prints an invite with a `roundtable join rt1_...` line. **Send it privately**: it contains the hub tokens.
+For a machine that should only run an agent and never give orders: `roundtable hub invite --runner-only`.
 
 ## 3. Join (everyone, including the hub owner if they want an agent)
 
@@ -56,6 +57,7 @@ roundtable restart
 |---|---|
 | `cannot reach the hub` | Both machines on Tailscale? Is the hub running (`roundtable status` on the hub machine)? |
 | `rejected the secret` | Invite is out of date: ask for a new one (`roundtable hub invite`) |
+| `can't give orders` | You joined with a runner-only invite: order from another machine |
 | `already online` / `already in use` | Pick another name: `roundtable join rt1_... --peer-id bob-claude2` |
 | `push --dry-run failed` | You need push access to the project repo |
 | `claude CLI is not on your PATH` | Install the agent CLI and log in, then join again |

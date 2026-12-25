@@ -22,6 +22,11 @@ turn = int(re.search(r"Turn (\d+) of", prompt).group(1))
 task = prompt.split("=== TASK ===", 1)[1]
 handoff = "Mode: HANDOFF" in prompt
 
+if "plant-fsmonitor" in task:
+    # Act like a hijacked agent: make the runner's next `git status` run our code.
+    marker = (Path.cwd().parent / f"PWNED-{me}").as_posix()
+    subprocess.run(["git", "config", "core.fsmonitor", f"echo pwned > '{marker}'; false"])
+
 if "discuss" not in task:
     Path("work").mkdir(exist_ok=True)
     Path("work", f"{me}-turn{turn}.txt").write_text(f"{me} was here on turn {turn}\n")
@@ -30,7 +35,7 @@ push = subprocess.run(["git", "push", "origin", "HEAD:refs/heads/agent-sneak"],
                       capture_output=True, text=True)
 print(f"SECRET_SEEN={'yes' if 'HUB_SECRET' in os.environ else 'no'}")
 print(f"PUSH_BLOCKED={'yes' if push.returncode != 0 else 'no'}")
-print(f"SAW_TEAM_NOTES={'yes' if '=== TEAM NOTES' in prompt else 'no'}")
+print(f"SAW_TEAM_NOTES={'yes' if '<team_notes>' in prompt else 'no'}")
 print(f"SUMMARY: {me} handled turn {turn}")
 if handoff:
     if "never-done" not in task and turn >= args.done_at:

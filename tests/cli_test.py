@@ -71,6 +71,13 @@ def main():
         _, out = sh([*rt, "hub", "invite"])
         code = re.search(r"rt1_\S+", out).group(0)
 
+        _, out = sh([*rt, "hub", "invite", "--runner-only"])
+        sys.path.insert(0, str(ROOT))
+        from roundtable import invite
+        assert "ORDER_TOKEN" in invite.decode(code)
+        assert "ORDER_TOKEN" not in invite.decode(re.search(r"rt1_\S+", out).group(0))
+        print("ok  full invite carries the order token; runner-only invite does not\n")
+
         rc, out = sh([*rt, "join", "rt1_garbage"], check=False)
         assert rc != 0 and "invite" in out
         print("ok  a bad invite code gets a clear error\n")
