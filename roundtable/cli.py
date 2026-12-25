@@ -22,6 +22,10 @@ from roundtable.protocol import PEER_ID_RE
 # Windows: don't flash a console window for each program we start (the runner has none).
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
+# Push --dry-run target for access checks. Testing the live branch would fail as non-fast-forward
+# whenever teammates have pushed; a ref that never exists tests only permission (dry run creates nothing).
+ACCESS_CHECK_REF = "refs/heads/roundtable/access-check"
+
 # ------------------------------------------------------------------ output
 _TTY = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
@@ -305,8 +309,7 @@ def cmd_join(a):
         p = git("clone", "-q", repo, str(workdir))
         if p.returncode != 0:
             fail(f"git clone failed: {p.stderr.strip()}")
-    live = ctl.settings()["live_branch"]
-    dry = git("push", "--dry-run", "-q", "origin", f"HEAD:refs/heads/{live}", cwd=workdir)
+    dry = git("push", "--dry-run", "-q", "origin", f"HEAD:{ACCESS_CHECK_REF}", cwd=workdir)
     if dry.returncode != 0:
         warn(f"git push --dry-run failed; your agent's work cannot be pushed until it works:\n  "
              f"{dry.stderr.strip()}")
@@ -481,7 +484,7 @@ def cmd_doctor(a):
         if (wd / ".git").is_dir() and reachable:
             check("git can push the shared code branch",
                   git("push", "--dry-run", "-q", "origin",
-                      f"HEAD:refs/heads/{ctl.settings()['live_branch']}", cwd=wd).returncode == 0,
+                      f"HEAD:{ACCESS_CHECK_REF}", cwd=wd).returncode == 0,
                   "you need push access to the project repo")
     print()
     if problems:
