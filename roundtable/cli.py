@@ -17,7 +17,7 @@ import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from roundtable import GITHUB_REPO, __version__, config, gitsafe, invite, service
+from roundtable import GITHUB_REPO, __version__, config, gitsafe, invite, service, tunnel
 from roundtable.protocol import PEER_ID_RE
 
 # ------------------------------------------------------------------ output
@@ -86,14 +86,6 @@ def git(*args, cwd=None) -> subprocess.CompletedProcess:
                           env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
 
 
-def tailscale_ip() -> str | None:
-    if not shutil.which("tailscale"):
-        return None
-    p = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True)
-    lines = p.stdout.split()
-    return lines[0] if p.returncode == 0 and lines else None
-
-
 def installed_agents() -> list[str]:
     return [a for a in ("claude", "codex") if shutil.which(a)]
 
@@ -133,7 +125,7 @@ def try_status(url, secret):
             msg = "the hub rejected the secret (invite code out of date?)"
         elif isinstance(e, (ConnectionRefusedError, TimeoutError)) or "refused" in msg.lower() \
                 or "timed out" in msg.lower():
-            msg = "nothing answered there: is the hub running, and are you on its Tailscale network?"
+            msg = "nothing answered: is the hub running, and is this machine online?"
         return None, msg or e.__class__.__name__
 
 
@@ -162,9 +154,27 @@ def start_service(role: str, no_service: bool) -> str:
     return kind
 
 
+def public_url_file() -> Path:
+    return config.home() / "hub-public-url"
+
+
+def public_url(hub: dict) -> str | None:
+    """The address teammates use. ngrok's is written by the running hub."""
+    expose = hub.get("expose", "direct")
+    if expose == "ngrok":
+        f = public_url_file()
+        return f.read_text(encoding="utf-8").strip() if f.exists() else None
+    if expose == "url":
+        return hub["public_url"]
+    return f"ws://{hub['bind']}:{hub['port']}"
+
+
 def invite_text(cfg, runner_only=False) -> str:
     hub = cfg["hub"]
-    code = invite.encode(f"ws://{hub['bind']}:{hub['port']}", hub["secret"],
+    url = public_url(hub)
+    if not url:
+        fail("the hub hasn't reported its ngrok address yet: is it running? See `roundtable logs hub`.")
+    code = invite.encode(url, hub["secret"],
                          hub["project_repo"], hub["branch"],
                          order_token=None if runner_only else hub["order_secret"])
     raw = f"https://raw.githubusercontent.com/{GITHUB_REPO}/main"
@@ -181,7 +191,7 @@ def invite_text(cfg, runner_only=False) -> str:
 
 
 def is_private_link(ip: str) -> bool:
-    """Loopback or Tailscale (100.64.0.0/10, fd7a:115c:a1e0::/48): traffic is local or encrypted."""
+    """Loopback or a VPN range (100.64.0.0/10, fd7a:115c:a1e0::/48): local or encrypted."""
     try:
         addr = ipaddress.ip_address(ip)
     except ValueError:
@@ -197,19 +207,37 @@ def cmd_hub_init(a):
     origin = git("remote", "get-url", "origin").stdout.strip() or None
     repo = a.repo or hub.get("project_repo") or ask(
         "Shared project repo your team's agents will push to", default=origin)
-    # A saved 127.0.0.1 was only a fallback: prefer Tailscale once it is up.
-    saved = hub.get("bind") if hub.get("bind") != "127.0.0.1" else None
-    bind = a.bind or saved or tailscale_ip()
-    if bind and not is_private_link(bind):
-        warn(f"{bind} is not a Tailscale address: hub tokens and tasks will cross the network "
-             "unencrypted (ws://). Use a Tailscale IP unless this network is trusted.")
-    if not bind:
-        warn("Tailscale is not installed or not up, so the hub will only accept connections "
-             "from this machine.\n  Install it (https://tailscale.com/download), then rerun "
-             "`roundtable hub init`, or pass --bind <ip>.")
-        bind = "127.0.0.1"
+    # How teammates reach the hub: ngrok (default), your own HTTPS URL, or a LAN/VPN IP.
+    if a.bind:
+        expose = "direct"
+    elif a.public_url:
+        expose = "url"
+        if not a.public_url.startswith("wss://"):
+            fail("--public-url must start with wss:// (the hub's tokens must not cross the internet in clear)")
+        hub["public_url"] = a.public_url.rstrip("/")
+    else:
+        expose = hub.get("expose") or ("direct" if hub.get("bind", "127.0.0.1") != "127.0.0.1" else "ngrok")
+    bind = a.bind or (hub.get("bind") if expose == "direct" else None) or "127.0.0.1"
+    if expose == "direct" and not is_private_link(bind):
+        warn(f"{bind} is a plain network address: hub tokens and tasks cross it unencrypted "
+             "(ws://). Only use this on a network you trust; otherwise drop --bind to use ngrok.")
+    if expose == "ngrok":
+        token = a.ngrok_token or os.environ.get("NGROK_AUTHTOKEN") or hub.get("ngrok_token")
+        if not token:
+            info("Teammates reach the hub over the internet through ngrok (free, encrypted; they "
+                 f"install nothing).\n  1. Make a free account: {tunnel.SIGNUP}\n"
+                 f"  2. Copy your authtoken:  {tunnel.TOKEN_PAGE}")
+            token = ask("Paste your ngrok authtoken")
+        hub["ngrok_token"] = token.strip()
+        info("installing ngrok's agent package (only the hub machine needs it)")
+        try:
+            tunnel.ensure_package()
+        except subprocess.CalledProcessError:
+            fail("could not install the `ngrok` Python package; check your internet connection")
+        public_url_file().unlink(missing_ok=True)  # the hub writes the fresh one
     hub.update({
         "project_repo": repo,
+        "expose": expose,
         "bind": bind,
         "port": a.port or hub.get("port") or 8765,
         "branch": a.branch or hub.get("branch") or "roundtable/live",
@@ -221,7 +249,7 @@ def cmd_hub_init(a):
         "order_secret": (not a.rotate_tokens and hub.get("order_secret")) or secrets.token_urlsafe(32),
     })
     try:
-        invite.encode(f"ws://{bind}:{hub['port']}", hub["secret"], repo, hub["branch"])
+        invite.encode(public_url(hub) or "wss://check.invalid", hub["secret"], repo, hub["branch"])
     except ValueError as e:
         fail(str(e))
     cfg["hub"] = hub
@@ -230,11 +258,16 @@ def cmd_hub_init(a):
         cfg["client"] = {"hub_url": url, "secret": hub["order_secret"]}
     config.save(cfg)
 
+    if service.running_pid("hub"):  # pick up new settings
+        service.stop("hub")
     kind = start_service("hub", a.no_service)
-    if not wait_until(lambda: try_status(url, hub["order_secret"])[0] is not None, 20):
+    up = lambda: try_status(url, hub["order_secret"])[0] is not None and public_url(hub)
+    if not wait_until(up, 40):
         print(tail(config.log_path("hub"), 20), file=sys.stderr)
         fail(f"the hub did not come up. Log: {config.log_path('hub')}")
-    ok(f"Hub running on {url} as {service.describe(kind)}")
+    where = {"ngrok": "reachable over the internet through ngrok (encrypted)",
+             "url": "reachable at your public address", "direct": f"listening on {bind}"}[expose]
+    ok(f"Hub running as {service.describe(kind)}, {where}")
     ok(f"Project repo: {repo}  (shared branch: {hub['branch']})")
     print()
     print(invite_text(cfg))
@@ -269,7 +302,9 @@ def cmd_hub_serve(a):
             host=a.host or cfg.get("bind", "127.0.0.1"),
             port=a.port or cfg.get("port", 8765), db=a.db or cfg.get("db", str(config.home() / "hub.db")),
             max_turns=a.max_turns or cfg.get("max_turns", 12),
-            turn_timeout=cfg.get("turn_timeout", 1800)))
+            turn_timeout=cfg.get("turn_timeout", 1800),
+            ngrok_token=cfg.get("ngrok_token") if cfg.get("expose") == "ngrok" else None,
+            url_file=str(public_url_file())))
     except SystemExit:
         raise
     except BaseException:
@@ -289,14 +324,20 @@ def cmd_join(a):
     # Fail early if the hub is unreachable: nicer than a service retrying forever.
     st, err = try_status(tok["HUB_URL"], tok["HUB_SECRET"])
     if st is None:
-        fail(f"cannot reach the hub at {tok['HUB_URL']}: {err}\n"
-             "  Is this machine on the same Tailscale network, and is the hub running?")
-    ok(f"Hub reachable at {tok['HUB_URL']} ({len(st['peers'])} peer(s) online)")
+        fail(f"cannot reach your team's hub: {err}\n"
+             "  Check your internet connection, and ask the hub owner whether the hub is running.")
+    ok(f"Connected to your team's hub ({len(st['peers'])} teammate(s) online)")
 
+    # Use the one agent CLI installed here; ask only when it's ambiguous.
     found = installed_agents()
-    agent = a.agent or ask("Which agent runs on this machine?",
-                           default=found[0] if found else None,
-                           choices=["claude", "codex", "antigravity"])
+    if a.agent:
+        agent = a.agent
+    elif len(found) == 1:
+        agent = found[0]
+        ok(f"Found the {agent} CLI on this machine: using it")
+    else:
+        agent = ask("Which agent runs on this machine?", default=found[0] if found else None,
+                    choices=["claude", "codex", "antigravity"])
     if not a.cmd:
         if agent not in AGENT_PRESETS:
             fail(f"'{agent}' has no built-in command; pass --cmd \"your-cli {{prompt}}\"")
@@ -306,9 +347,10 @@ def cmd_join(a):
     taken = {p["peer_id"] for p in st["peers"]}
     cfg = config.load()
     mine = cfg.get("runner", {}).get("peer_id")
-    peer = a.peer_id or (mine if mine and agent == cfg["runner"].get("agent") else None) \
-        or ask("Your name on the team (other agents hand work to this name)",
-               default=default_peer_id(agent))
+    peer = a.peer_id or (mine if mine and agent == cfg["runner"].get("agent") else None)
+    if not peer:  # pick a free name from user and agent: alice-claude, alice-claude-2, ...
+        base = default_peer_id(agent)
+        peer = next(n for n in [base] + [f"{base[:29]}-{i}" for i in range(2, 100)] if n not in taken)
     if not PEER_ID_RE.match(peer):
         fail(f"invalid name '{peer}': use letters, digits, '.', '_' or '-' (max 32)")
     if peer in taken and peer != mine:
@@ -347,6 +389,8 @@ def cmd_join(a):
         print(tail(config.log_path("runner"), 20), file=sys.stderr)
         fail(f"the runner did not come online. Log: {config.log_path('runner')}")
     ok(f"Joined as {_c('1', peer)} ({agent}), running as {service.describe(kind)}")
+    info("Teammates give your agent work with: roundtable order --to " + peer + ' "..."'
+         "  (rename with: roundtable join <code> --peer-id NAME)")
     if agent == "antigravity":
         from roundtable.adapters import antigravity
         info(f"Open {workdir} in Antigravity and add this to its workspace rules. Someone must "
@@ -503,10 +547,6 @@ def cmd_doctor(a):
 
     check(f"Python {sys.version.split()[0]}", sys.version_info >= (3, 10), "Python 3.10+ is required")
     check("git installed", shutil.which("git"), "install git")
-    if shutil.which("tailscale"):
-        check(f"Tailscale up ({tailscale_ip()})", tailscale_ip(), "run `tailscale up`")
-    else:
-        warn("Tailscale not installed: fine on one machine, needed across machines")
     if not any(r in cfg for r in service.ROLES):
         check("set up", False, "run `roundtable hub init` or `roundtable join <invite>`")
         raise SystemExit(1)
@@ -578,7 +618,9 @@ def build_parser() -> argparse.ArgumentParser:
     hsub = hub.add_subparsers(dest="hub_cmd", metavar="SUBCOMMAND", required=True)
     p = hsub.add_parser("init", help="set up and start the hub on this machine")
     p.add_argument("--repo", help="shared project git URL (default: this folder's origin)")
-    p.add_argument("--bind", help="IP to listen on (default: this machine's Tailscale IP)")
+    p.add_argument("--ngrok-token", help="ngrok authtoken (default: $NGROK_AUTHTOKEN, else asked)")
+    p.add_argument("--public-url", help="your own wss:// address in front of the hub, instead of ngrok")
+    p.add_argument("--bind", help="listen on this LAN/VPN IP with plain ws:// instead of ngrok")
     p.add_argument("--port", type=int)
     p.add_argument("--branch", help="shared branch (default roundtable/live)")
     p.add_argument("--max-turns", type=int, help="turn ceiling per HANDOFF session (default 12)")

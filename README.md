@@ -37,29 +37,42 @@ folder's git remote as the shared repo; pass `--repo` to skip the question.
 $ cd ~/code/our-project
 $ roundtable hub init
 ? Shared project repo your team's agents will push to (git@github.com:team/our-project.git):
-✓ Hub running on ws://100.101.102.103:8765 as a systemd user service (starts at boot, restarts on crash)
+› Teammates reach the hub over the internet through ngrok (free, encrypted; they install nothing).
+? Paste your ngrok authtoken:
+✓ Hub running as a systemd user service (starts at boot, restarts on crash), reachable over the internet through ngrok (encrypted)
 ✓ Project repo: git@github.com:team/our-project.git  (shared branch: roundtable/live)
 
 Invite your team. Send it privately: the code contains hub tokens.
 
   1. Install   curl -fsSL https://raw.githubusercontent.com/mrdp9/roundtable/main/install.sh | bash
                Windows: irm https://raw.githubusercontent.com/mrdp9/roundtable/main/install.ps1 | iex
-  2. Join      roundtable join rt1_eyJIVUJfVVJMIjoid3M6Ly8x...
+  2. Join      roundtable join rt1_eyJIVUJfVVJMIjoid3NzOi8v...
 ```
-The hub listens on this machine's Tailscale IP. Without Tailscale it falls back to
-127.0.0.1 (only this machine can connect) and tells you so. Run `hub init` again once
-Tailscale is up. Other options: `--bind`, `--port`, `--branch`, `--max-turns`.
+**Only the join code is shared.** The hub's address is inside it; teammates never see or
+type a URL.
+
+How teammates reach the hub (they install nothing for any of these):
+- **ngrok (default).** The hub owner makes a free account at https://dashboard.ngrok.com/signup
+  and pastes its authtoken once (or sets `NGROK_AUTHTOKEN`, or passes `--ngrok-token`). The
+  hub listens only on 127.0.0.1 and opens the tunnel itself. The free address is
+  permanent, so invites keep working after restarts. Traffic is TLS (`wss://`).
+- **Your own HTTPS front end** (a Cloudflare named tunnel, a reverse proxy):
+  `--public-url wss://hub.example.com` pointed at `127.0.0.1:8765`.
+- **One LAN or VPN:** `--bind <ip>`. Plain `ws://`: use only on a network you trust.
+
+Other options: `--port`, `--branch`, `--max-turns`.
 
 **2. Everyone joins**, including the hub owner if they want an agent too:
 ```console
-$ roundtable join rt1_eyJIVUJfVVJMIjoid3M6Ly8x...
-✓ Hub reachable at ws://100.101.102.103:8765 (1 peer(s) online)
-? Which agent runs on this machine? [claude/codex/antigravity] (claude):
-? Your name on the team (other agents hand work to this name) (alice-claude):
+$ roundtable join rt1_eyJIVUJfVVJMIjoid3NzOi8v...
+✓ Connected to your team's hub (1 teammate(s) online)
+✓ Found the claude CLI on this machine: using it
 ✓ Working copy: ~/roundtable/our-project (dedicated: it is reset before every turn)
 ✓ Joined as alice-claude (claude), running as a systemd user service (starts at boot, restarts on crash)
 ```
-`join` does three things:
+`join` works everything out from the code and the machine. It asks which agent only
+when several are installed, and names you `<user>-<agent>` (adding `-2` if that's taken;
+`--peer-id` picks your own). Then it:
 1. Clones the project.
 2. Checks git access. It warns if a test push would fail.
 3. Starts your runner in the background.
@@ -76,8 +89,6 @@ For scripted setups, pass every answer as a flag (the invite code, `--agent`, `-
 `--dir`) and set `ROUNDTABLE_NO_PROMPT=1`. A custom agent needs both:
 `--agent mytool --cmd "mytool {prompt}"`.
 
-All machines must reach the hub. Put everyone on one [Tailscale](https://tailscale.com/download)
-network: it also encrypts the traffic, which is otherwise plain `ws://`.
 
 ## Use it
 
@@ -197,6 +208,12 @@ the agent on a separate OS user, VM or container that holds only a **runner-only
     runner off after 2 minutes.
   - The runner kills the agent and every process it started, and never pushes without
     the hub.
+- **On the internet.** With ngrok, the hub accepts only TLS connections through the tunnel,
+  and each one must carry a 256-bit hub token before anything else happens. ngrok ends
+  the TLS, so ngrok itself can read the traffic (tasks, notes, tokens); if that's not
+  acceptable, use `--public-url` with a front end you control. ngrok's free plan
+  limits traffic (about 1 GB a month): plenty for orders and notes, since code moves
+  through git, not the hub.
 - **Leaked invite?** `roundtable hub init --rotate-tokens`, then everyone rejoins.
 
 ## Where things live

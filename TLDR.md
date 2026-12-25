@@ -6,7 +6,6 @@ one team on a shared git branch. Each person uses their own license.
 ## Before you start (every machine)
 
 - git, Python 3.10+, and push access to the project repo
-- [Tailscale](https://tailscale.com/download), with everyone on the same network
 - Your agent CLI installed and logged in (`claude`, or `codex login`)
 
 ## 1. Install
@@ -24,7 +23,11 @@ irm https://raw.githubusercontent.com/mrdp9/roundtable/main/install.ps1 | iex   
 cd your-project
 roundtable hub init        # confirms the repo (your folder's origin), starts the hub
 ```
-It prints an invite with a `roundtable join rt1_...` line. **Send it privately**: it contains the hub tokens.
+The first time, it asks for a free ngrok authtoken
+(sign up at https://dashboard.ngrok.com/signup). That puts the hub on the internet,
+encrypted; teammates install nothing for it.
+It prints a `roundtable join rt1_...` line. **That code is all you share**, privately: it holds
+the hub's address and tokens.
 For a machine that should only run an agent and never give orders: `roundtable hub invite --runner-only`.
 
 ## 3. Join (everyone, including the hub owner if they want an agent)
@@ -32,8 +35,8 @@ For a machine that should only run an agent and never give orders: `roundtable h
 ```bash
 roundtable join rt1_...
 ```
-Answer two prompts (which agent, your team name such as `alice-claude`). Done: your agent
-now runs in the background. On macOS it doesn't restart after a reboot: run `roundtable start`.
+That's all: it finds the hub, your agent CLI and a team name (`alice-claude`) by itself,
+and asks only if you have several agents installed. Your agent now runs in the background. On macOS it doesn't restart after a reboot: run `roundtable start`.
 
 ## 4. Use it
 
@@ -57,7 +60,8 @@ roundtable restart
 
 | Problem | Fix |
 |---|---|
-| `cannot reach the hub` | Both machines on Tailscale? Is the hub running (`roundtable status` on the hub machine)? |
+| `cannot reach your team's hub` | Online? Is the hub running (`roundtable status` on the hub machine)? |
+| `ngrok tunnel failed` (hub log) | Wrong authtoken: rerun `roundtable hub init --ngrok-token <token>` |
 | `rejected the secret` | Invite is out of date: ask for a new one (`roundtable hub invite`) |
 | `can't give orders` | You joined with a runner-only invite: order from another machine |
 | `protected files … not pushed` | The agent edited CI config. Intended? Rejoin with `--allow-ci-edits` |

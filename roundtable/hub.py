@@ -518,11 +518,24 @@ class Hub:
 
 
 async def serve(secret: str, order_secret: str, host: str, port: int, db: str,
-                max_turns: int = 12, turn_timeout: float = 1800, transcript_turns: int = 6):
+                max_turns: int = 12, turn_timeout: float = 1800, transcript_turns: int = 6,
+                ngrok_token: str | None = None, url_file: str | None = None):
     if len(secret) < 16 or len(order_secret) < 16 or secret == order_secret:
         raise SystemExit("hub needs two different tokens of at least 16 characters")
     hub = Hub(secret, order_secret, Store(db), max_turns, turn_timeout, transcript_turns)
     async with ws_serve(hub.handler, host, port, process_request=hub.process_request,
                         ping_interval=20, ping_timeout=20, max_size=8 * 2**20):
         log.info("hub listening on ws://%s:%d (db=%s)", host, port, db)
+        listener = None
+        if ngrok_token:
+            from roundtable.tunnel import open_tunnel
+            try:
+                listener, url = await open_tunnel(port, ngrok_token)
+            except Exception as e:
+                raise SystemExit(f"ngrok tunnel failed: {e}")
+            log.info("public address (ngrok, TLS): %s", url)
+            if url_file:
+                with open(url_file, "w", encoding="utf-8") as f:
+                    f.write(url)
         await asyncio.Future()
+        del listener
