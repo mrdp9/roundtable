@@ -163,7 +163,8 @@ def _spawn(role):
     argv = serve_argv(role, windowless=True)
     env = {**os.environ, "ROUNDTABLE_HOME": str(config.home())}
     if sys.platform == "win32":
-        kw["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        # Hidden console (not detached) so programs it starts never open a window.
+        kw["creationflags"] = NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         # Also leave a parent Job object (terminal/IDE), which would otherwise kill the runner on close.
         breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
         try:
