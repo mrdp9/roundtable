@@ -9,6 +9,9 @@ import sys
 import uuid
 from pathlib import Path
 
+# Windows: don't flash a console window for each program we start (the runner has none).
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
 
 def home() -> Path:
     """Config, logs, pid files and local copies of team state all live here."""
@@ -72,4 +75,4 @@ def _private_file(p: Path):
         return
     user = os.environ.get("USERNAME") or getpass.getuser()
     subprocess.run(["icacls", str(p), "/inheritance:r", "/grant:r", f"{user}:(F)"],
-                   capture_output=True)
+                   capture_output=True, creationflags=NO_WINDOW)

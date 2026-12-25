@@ -15,9 +15,13 @@ import hashlib
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from roundtable import config
+
+# Windows: don't flash a console window for each program we start (the runner has none).
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 GIT_TIMEOUT = 600  # a push or fetch stuck on a prompt must not hold the turn lock forever
 
@@ -69,6 +73,7 @@ def run(repo: Path, *args: str, timeout: float = GIT_TIMEOUT) -> subprocess.Comp
     restore_if_tampered(repo)
     try:
         return subprocess.run(argv(repo, *args), capture_output=True, text=True, env=env(),
-                              encoding="utf-8", errors="replace", timeout=timeout)
+                              encoding="utf-8", errors="replace", timeout=timeout,
+                              creationflags=NO_WINDOW)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(args, 124, "", f"git {args[0]} timed out after {timeout}s")

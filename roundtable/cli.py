@@ -19,6 +19,9 @@ from roundtable import GITHUB_REPO, __version__, config, control, gitsafe, invit
 from roundtable.control import Control, ControlError
 from roundtable.protocol import PEER_ID_RE
 
+# Windows: don't flash a console window for each program we start (the runner has none).
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
 # ------------------------------------------------------------------ output
 _TTY = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
@@ -82,7 +85,8 @@ def git(*args, cwd=None) -> subprocess.CompletedProcess:
         # An agent's working copy: never run hooks or config it may have planted.
         return gitsafe.run(Path(cwd), *args, timeout=120)
     return subprocess.run(["git", *args], capture_output=True, text=True, timeout=120,
-                          env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+                          env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                          creationflags=NO_WINDOW)
 
 
 def installed_agents() -> list[str]:

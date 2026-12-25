@@ -12,6 +12,9 @@ from xml.sax.saxutils import escape
 
 from roundtable import config
 
+# Windows: don't flash a console window for each helper program we start.
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
 ROLES = ("runner",)
 
 
@@ -122,7 +125,8 @@ def stop(role):
     if kind == "systemd":
         subprocess.run(["systemctl", "--user", "stop", _unit_name(role)], capture_output=True)
     elif kind == "schtasks":
-        subprocess.run(["schtasks", "/End", "/TN", _task_name(role)], capture_output=True)
+        subprocess.run(["schtasks", "/End", "/TN", _task_name(role)], capture_output=True,
+                       creationflags=NO_WINDOW)
     pid = running_pid(role)
     if pid:
         _kill(pid)
@@ -137,7 +141,8 @@ def remove(role):
         _unit_path(role).unlink(missing_ok=True)
         subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
     elif kind == "schtasks":
-        subprocess.run(["schtasks", "/Delete", "/F", "/TN", _task_name(role)], capture_output=True)
+        subprocess.run(["schtasks", "/Delete", "/F", "/TN", _task_name(role)], capture_output=True,
+                       creationflags=NO_WINDOW)
     cfg = config.load()
     cfg.get("services", {}).pop(role, None)
     config.save(cfg)
@@ -195,7 +200,8 @@ def _alive(pid: int) -> bool:
 
 def _kill(pid: int):
     if sys.platform == "win32":
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True,
+                       creationflags=NO_WINDOW)
     else:
         import signal
         try:
@@ -209,7 +215,7 @@ def _systemctl(*args):
 
 
 def _run(argv):
-    p = subprocess.run(argv, capture_output=True, text=True)
+    p = subprocess.run(argv, capture_output=True, text=True, creationflags=NO_WINDOW)
     if p.returncode != 0:
         raise RuntimeError(f"{' '.join(argv[:3])} failed: {(p.stderr or p.stdout).strip()}")
 

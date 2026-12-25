@@ -34,6 +34,9 @@ from roundtable.control import (Control, ControlError, lock_is_stale, pending_tu
                                 read_json, session_state, turn_name, write_json)
 from roundtable.protocol import CONTINUE, DONE, ERROR, HANDOFF, parse_directives
 
+# Windows: don't flash a console window for each program we start (the runner has none).
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
 log = logging.getLogger("runner")
 
 # Command templates. "{prompt}" in an argument is replaced by the prompt;
@@ -209,7 +212,7 @@ class Runner:
             exclude.write_text(text.rstrip("\n") + "\n.roundtable/\n", encoding="utf-8")
         # Guard hook so the agent cannot push on its own.
         hooks = Path(subprocess.run(["git", "-C", str(self.repo), "rev-parse", "--git-path", "hooks"],
-                                    capture_output=True, text=True).stdout.strip())
+                                    capture_output=True, text=True, creationflags=NO_WINDOW).stdout.strip())
         if not hooks.is_absolute():
             hooks = self.repo / hooks
         hooks.mkdir(parents=True, exist_ok=True)
@@ -339,7 +342,7 @@ class Runner:
         use_stdin = not any("{prompt}" in a for a in self.cmd)
         argv = [a.replace("{prompt}", prompt) for a in self.cmd]
         # Own process group, so a cancel can kill the agent and everything it started.
-        group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32"
+        group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | NO_WINDOW} if sys.platform == "win32"
                  else {"start_new_session": True})
         self.proc = await asyncio.create_subprocess_exec(
             *argv, cwd=str(self.repo), env=agent_env(),
@@ -363,7 +366,8 @@ class Runner:
         pid = self.proc.pid
         log.warning("killing agent process tree %d", pid)
         if sys.platform == "win32":
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True,
+                           creationflags=NO_WINDOW)
         else:
             try:
                 os.killpg(pid, signal.SIGKILL)
