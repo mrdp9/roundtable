@@ -33,6 +33,7 @@ from pathlib import Path
 from roundtable import gitsafe
 
 BRANCH = "roundtable/control"
+SAFE_CONFIG = ("-c", "core.symlinks=false")
 SETTINGS = {"version": 1, "live_branch": "roundtable/live", "max_turns": 12, "turn_timeout": 1800}
 
 
@@ -102,7 +103,9 @@ class Control:
 
     # ------------------------------------------------------------ git
     def _git(self, *args, check=True):
-        p = gitsafe.run(self.path, "-c", f"user.name={self.who}",
+        # core.symlinks=false: a symlink committed to the control branch would otherwise make our
+        # writes land on whatever file it points to, outside the clone. As plain files they can't.
+        p = gitsafe.run(self.path, "-c", f"user.name={self.who}", *SAFE_CONFIG,
                         "-c", f"user.email={self.who}@roundtable.local", *args, timeout=120)
         if check and p.returncode != 0:
             raise ControlError(f"git {args[0]} failed: {(p.stderr or p.stdout).strip()}")
@@ -118,7 +121,7 @@ class Control:
         if (self.path / ".git").is_dir():
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        p = gitsafe.run(self.path.parent, "clone", "-q", "--single-branch", "--branch", self.branch,
+        p = gitsafe.run(self.path.parent, *SAFE_CONFIG, "clone", "-q", "--single-branch", "--branch", self.branch,
                         self.url, str(self.path), timeout=300)
         if p.returncode != 0:
             raise ControlError(f"cannot clone {self.url}: {p.stderr.strip()}")

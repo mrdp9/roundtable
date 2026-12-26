@@ -136,8 +136,8 @@ to show them or open a pull request. Never push to that branch yourself.
 
 **Invite someone else.** `roundtable invite` prints the code again; then step 4, items 4 and 5.
 
-**Stop.** `roundtable cancel` stops the current task. `roundtable stop` and `roundtable start` turn
-this computer's agent off and on. On a Mac it needs `roundtable start` after a restart.
+**Stop.** `roundtable cancel` stops the current task. `roundtable stop` and `roundtable start`
+turn this computer's agent off and on.
 
 **Leave.** `roundtable uninstall --yes`, after they confirm.
 

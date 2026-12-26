@@ -22,17 +22,29 @@ else
   SRC="${ROUNDTABLE_SRC:-https://github.com/$REPO/archive/$REF.tar.gz}"
 fi
 
-command -v git >/dev/null || die "git is required (Ubuntu: sudo apt install git)"
-command -v python3 >/dev/null || die "Python 3.10+ is required (Ubuntu: sudo apt install python3)"
-python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || die "Python 3.10+ is required"
+case "$(uname -s)" in
+  Darwin) PY_HINT="brew install python@3.12"; GIT_HINT="xcode-select --install" ;;
+  *)      PY_HINT="Ubuntu: sudo apt install python3"; GIT_HINT="Ubuntu: sudo apt install git" ;;
+esac
+command -v git >/dev/null || die "git is required ($GIT_HINT)"
+# The first Python 3.10+ found; macOS and Homebrew put newer ones outside the default PATH.
+PY=""
+for c in python3 python3.14 python3.13 python3.12 python3.11 python3.10 \
+         /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+  if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+    PY="$c"
+    break
+  fi
+done
+[ -n "$PY" ] || die "Python 3.10+ is required ($PY_HINT)"
 
 if [ ! -x "$PREFIX/venv/bin/python" ]; then
   say "creating $PREFIX"
   mkdir -p "$PREFIX"
-  if ! python3 -m venv "$PREFIX/venv" >/dev/null 2>&1; then
+  if ! "$PY" -m venv "$PREFIX/venv" >/dev/null 2>&1; then
     # Stock Ubuntu lacks python3-venv; bootstrap pip ourselves instead of needing sudo.
     rm -rf "$PREFIX/venv"
-    python3 -m venv --without-pip "$PREFIX/venv" || die "cannot create a Python venv"
+    "$PY" -m venv --without-pip "$PREFIX/venv" || die "cannot create a Python venv"
     "$PREFIX/venv/bin/python" - <<'EOF' || die "cannot install pip (try: sudo apt install python3-venv)"
 import subprocess, sys, tempfile, urllib.request, os
 p = os.path.join(tempfile.mkdtemp(), "get-pip.py")
@@ -50,7 +62,8 @@ ln -sf "$PREFIX/venv/bin/roundtable" "$BIN/roundtable"
 printf '\033[32m✓\033[0m %s\n\n' "$("$BIN/roundtable" --version) installed"
 case ":$PATH:" in
   *":$BIN:"*) ;;
-  *) echo "  Add it to your PATH:  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc && exec \$SHELL"; echo;;
+  *) rc='~/.bashrc'; case "${SHELL:-}" in *zsh) rc='~/.zshrc';; esac
+     echo "  Add it to your PATH:  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> $rc && exec \$SHELL"; echo;;
 esac
 cat <<'EOF'
   Start a team:       roundtable init

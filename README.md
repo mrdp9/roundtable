@@ -110,8 +110,11 @@ How the runner keeps running depends on the system:
 | System | Runs as | Starts | After a crash |
 |---|---|---|---|
 | Linux with systemd | user service | at boot (needs `loginctl enable-linger`, which `join` tries) | restarted |
+| macOS | login service (LaunchAgent) | when you log in | restarted |
 | Windows | Scheduled Task | when you log on; runs while you're logged on | restarted |
-| macOS, WSL without systemd, containers | background process | not automatically | not restarted: run `roundtable start` |
+| WSL without systemd, containers | background process | not automatically | not restarted: run `roundtable start` |
+
+Joined on a Mac with an older version? Run `roundtable join` again to switch to the login service.
 
 For scripted setups, pass every answer as a flag (the join code, `--agent`, `--peer-id`,
 `--dir`) and set `ROUNDTABLE_NO_PROMPT=1`. A custom agent needs both:
@@ -272,7 +275,7 @@ under a separate OS user, in a VM or container, or in a Codespace.
 |---|---|---|
 | Program | `~/.local/share/roundtable-cli`, `~/.local/bin/roundtable` | `%LOCALAPPDATA%\Programs\roundtable`, `%USERPROFILE%\.local\bin\roundtable.cmd` (added to your PATH) |
 | Config, logs (`logs/`), local copies of the control branch (`control/`) | `~/.config/roundtable` | `%LOCALAPPDATA%\roundtable` |
-| Service | `~/.config/systemd/user/roundtable-runner.service` | Scheduled Task "Roundtable runner" |
+| Service | `~/.config/systemd/user/roundtable-runner.service` (Linux), `~/Library/LaunchAgents/com.roundtable.runner.plist` (macOS) | Scheduled Task "Roundtable runner" |
 | Working copy | `~/roundtable/<project>` (runner state in `.git/roundtable/`) | `%USERPROFILE%\roundtable\<project>` |
 
 The team's history lives in the repo, on branch `roundtable/control`. `uninstall` keeps
@@ -286,6 +289,7 @@ trusts the working copy's current `.git/config`: if you edit it yourself, run
 
 ```bash
 pip install -e .
+python tests/unit_test.py   # pure logic and service command sequences, no real services
 python tests/e2e_test.py   # no server: two runners and a client coordinate through a bare git
                            # remote: routing, guardrails, notes, name ownership, git tampering,
                            # CI guard, simultaneous orders, cancel, crash recovery

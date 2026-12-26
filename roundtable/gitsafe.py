@@ -68,12 +68,14 @@ def env() -> dict:
     return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 
 
-def run(repo: Path, *args: str, timeout: float = GIT_TIMEOUT) -> subprocess.CompletedProcess:
-    """Run git in an agent-writable repo (blocking). Restores tampered config first."""
+def run(repo: Path, *args: str, timeout: float = GIT_TIMEOUT,
+        input: str | None = None) -> subprocess.CompletedProcess:
+    """Run git in an agent-writable repo (blocking). Restores tampered config first.
+    `input` is written to git's stdin (e.g. for hash-object --stdin)."""
     restore_if_tampered(repo)
     try:
         return subprocess.run(argv(repo, *args), capture_output=True, text=True, env=env(),
                               encoding="utf-8", errors="replace", timeout=timeout,
-                              creationflags=NO_WINDOW)
+                              creationflags=NO_WINDOW, input=input)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(args, 124, "", f"git {args[0]} timed out after {timeout}s")

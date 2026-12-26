@@ -1,0 +1,51 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python tests/unit_test.py
+      - run: python tests/e2e_test.py
+      - run: python tests/cli_test.py
+
+  installer:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash ./install.sh
+      - run: ~/.local/bin/roundtable --version
+      - if: matrix.os == 'macos-latest'
+        run: python3 tests/cli_test.py --rt ~/.local/bin/roundtable --services
+
+  installer-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: ./install.ps1
+      - shell: powershell
+        run: '& "$env:LOCALAPPDATA\Programs\roundtable\venv\Scripts\python.exe" -m roundtable --version'

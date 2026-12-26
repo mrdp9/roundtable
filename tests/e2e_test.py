@@ -66,6 +66,7 @@ def main():
     try:
         ag.stdin.write("café → 完了".encode("utf-8"))
         ag.stdin.close()
+        ag.stdin = None  # communicate() would flush the closed pipe on Linux
         turn = ag_dir / "mailbox" / "inbox" / "TURN.md"
         wait_for(lambda: turn.exists() and turn.stat().st_size > 0, "the antigravity inbox turn")
         assert "café → 完了" in turn.read_text(encoding="utf-8"), "prompt garbled in inbox"

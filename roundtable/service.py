@@ -1,12 +1,14 @@
-"""Run the runner in the background: systemd user service on Linux,
-a logon Scheduled Task on Windows, or a detached process elsewhere."""
+"""Run the runner in the background: systemd user service on Linux, a LaunchAgent
+(login service) on macOS, a logon Scheduled Task on Windows, or a detached process elsewhere."""
 from __future__ import annotations
 
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -21,6 +23,9 @@ ROLES = ("runner",)
 def backend() -> str:
     if sys.platform == "win32":
         return "schtasks"
+    if sys.platform == "darwin":
+        return "launchd" if subprocess.run(
+            ["launchctl", "print", f"gui/{os.getuid()}"], capture_output=True).returncode == 0 else "process"
     if shutil.which("systemctl") and subprocess.run(
             ["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0:
         return "systemd"
@@ -30,6 +35,7 @@ def backend() -> str:
 def describe(kind: str) -> str:
     return {"schtasks": "a Windows Scheduled Task (starts at logon, restarts on crash)",
             "systemd": "a systemd user service (starts at boot, restarts on crash)",
+            "launchd": "a macOS login service (starts when you log in, restarts on crash)",
             "process": "a background process (not restarted after reboot)"}[kind]
 
 
@@ -60,8 +66,48 @@ def _unit_path(role) -> Path:
     return base / "systemd" / "user" / _unit_name(role)
 
 
-def _quote_systemd(arg: str) -> str:
+def _quote_systemd(arg: str, expand_env: bool = True) -> str:
+    # systemd expands %specifiers everywhere; $VAR only in ExecStart (Environment= does not).
+    arg = arg.replace("%", "%%")
+    if expand_env:
+        arg = arg.replace("$", "$$")
     return '"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _systemd_unit(role: str) -> str:
+    return (
+        f"[Unit]\nDescription=Roundtable {role}\nAfter=network-online.target\n\n"
+        f"[Service]\nExecStart={' '.join(_quote_systemd(a) for a in serve_argv(role))}\n"
+        f"Environment={_quote_systemd('PATH=' + os.environ.get('PATH', ''), expand_env=False)}\n"
+        "Restart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n")
+
+
+def _label(role) -> str:
+    return f"com.roundtable.{role}"
+
+
+def _plist_path(role) -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{_label(role)}.plist"
+
+
+def _launchd_plist(role: str) -> dict:
+    return {"Label": _label(role), "ProgramArguments": serve_argv(role),
+            "EnvironmentVariables": {"PATH": os.environ.get("PATH", "")},
+            "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 5,
+            "StandardErrorPath": str(config.log_path(role).with_name(f"{role}-launchd.log"))}
+
+
+def _launchd_bootstrap(role: str):
+    # bootout finishes asynchronously, so a bootstrap right after it can fail briefly.
+    target = f"gui/{os.getuid()}"
+    for attempt in range(5):
+        p = subprocess.run(["launchctl", "bootstrap", target, str(_plist_path(role))],
+                           capture_output=True, text=True)
+        if p.returncode == 0:
+            return
+        if attempt < 4:
+            time.sleep(1)
+    raise RuntimeError(f"launchctl bootstrap failed: {(p.stderr or p.stdout).strip()}")
 
 
 def install(role: str, kind: str | None = None) -> str:
@@ -71,12 +117,7 @@ def install(role: str, kind: str | None = None) -> str:
     if kind == "systemd":
         unit = _unit_path(role)
         unit.parent.mkdir(parents=True, exist_ok=True)
-        unit.write_text(
-            f"[Unit]\nDescription=Roundtable {role}\nAfter=network-online.target\n\n"
-            f"[Service]\nExecStart={' '.join(_quote_systemd(a) for a in serve_argv(role))}\n"
-            f"Environment={_quote_systemd('PATH=' + os.environ.get('PATH', ''))}\n"
-            "Restart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n",
-            encoding="utf-8")
+        unit.write_text(_systemd_unit(role), encoding="utf-8")
         _systemctl("daemon-reload")
         _systemctl("enable", _unit_name(role))
         _systemctl("restart", _unit_name(role))
@@ -97,6 +138,15 @@ def install(role: str, kind: str | None = None) -> str:
         finally:
             os.unlink(f.name)
         _run(["schtasks", "/Run", "/TN", _task_name(role)])
+    elif kind == "launchd":
+        plist = _plist_path(role)
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        with plist.open("wb") as f:
+            plistlib.dump(_launchd_plist(role), f)
+        uid = os.getuid()
+        subprocess.run(["launchctl", "bootout", f"gui/{uid}/{_label(role)}"], capture_output=True)
+        subprocess.run(["launchctl", "enable", f"gui/{uid}/{_label(role)}"], capture_output=True)
+        _launchd_bootstrap(role)
     else:
         _spawn(role)
     config_kind = config.load()
@@ -115,6 +165,12 @@ def start(role):
         _systemctl("start", _unit_name(role))
     elif kind == "schtasks":
         _run(["schtasks", "/Run", "/TN", _task_name(role)])
+    elif kind == "launchd":
+        target = f"gui/{os.getuid()}/{_label(role)}"
+        if subprocess.run(["launchctl", "print", target], capture_output=True).returncode != 0:
+            _launchd_bootstrap(role)  # not loaded (e.g. after `stop`)
+        else:
+            _run(["launchctl", "kickstart", target])
     elif kind == "process":
         if not running_pid(role):
             _spawn(role)
@@ -127,6 +183,10 @@ def stop(role):
     elif kind == "schtasks":
         subprocess.run(["schtasks", "/End", "/TN", _task_name(role)], capture_output=True,
                        creationflags=NO_WINDOW)
+    elif kind == "launchd":
+        # Unload first: KeepAlive would restart a process we just killed.
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{_label(role)}"],
+                       capture_output=True)
     pid = running_pid(role)
     if pid:
         _kill(pid)
@@ -143,6 +203,8 @@ def remove(role):
     elif kind == "schtasks":
         subprocess.run(["schtasks", "/Delete", "/F", "/TN", _task_name(role)], capture_output=True,
                        creationflags=NO_WINDOW)
+    elif kind == "launchd":
+        _plist_path(role).unlink(missing_ok=True)
     cfg = config.load()
     cfg.get("services", {}).pop(role, None)
     config.save(cfg)

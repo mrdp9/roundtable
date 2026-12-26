@@ -48,8 +48,7 @@ roundtable join rt2_...
 That's all: it finds your agent CLI and a free team name (`alice-claude`) by itself,
 and asks only if you have several agents installed. Your agent then runs in the
 background. Works on your own computer or in a GitHub Codespace of the repo (raise the
-Codespace's idle timeout, or keep it open, or the agent stops with it). On macOS it
-doesn't restart after a reboot: run `roundtable start`.
+Codespace's idle timeout, or keep it open, or the agent stops with it).
 
 ## 4. Use it
 

@@ -102,6 +102,22 @@ def default_peer_id(agent: str) -> str:
     return re.sub(r"[^a-z0-9_.-]", "-", raw)[:32].strip("-.") or agent
 
 
+def name_free(peer: str, team: dict, inst: str) -> bool:
+    """A name is usable if this install already holds it exactly, or nobody holds it. Names
+    that differ only in case share one team file on Windows and macOS, so they count as taken."""
+    if peer in team:
+        return (team[peer] or {}).get("instance") == inst
+    return not any(n.lower() == peer.lower() for n in team)
+
+
+def agent_exe(runner_cfg: dict) -> str:
+    """The agent program a join set up: the first word of its command, quotes respected."""
+    from roundtable.runner import AGENT_PRESETS, split_cmd
+    if runner_cfg.get("cmd"):
+        return split_cmd(runner_cfg["cmd"])[0]
+    return AGENT_PRESETS.get(runner_cfg["agent"], ["?"])[0]
+
+
 def run_async(coro):
     try:
         return asyncio.run(coro)
@@ -275,21 +291,25 @@ def cmd_join(a):
 
     # A name belongs to the install that first used it.
     inst = control.instance_hash(cfg["instance"])
-    ours = lambda n: n not in team or (team[n] or {}).get("instance") == inst
     peer = a.peer_id
     if not peer:
         base = default_peer_id(agent)
-        peer = next(n for n in [base] + [f"{base[:29]}-{i}" for i in range(2, 100)] if ours(n))
+        peer = next(n for n in [base] + [f"{base[:29]}-{i}" for i in range(2, 100)]
+                    if name_free(n, team, inst))
     if not PEER_ID_RE.match(peer):
         fail(f"invalid name '{peer}': use letters, digits, '.', '_' or '-' (max 32)")
-    if not ours(peer):
+    if not name_free(peer, team, inst):
+        close = next((n for n in team if n != peer and n.lower() == peer.lower()), None)
+        if close:
+            fail(f"'{peer}' is too close to an existing name '{close}'. Pick another name with --peer-id.")
         fail(f"'{peer}' is another teammate's agent. Pick another name with --peer-id.")
     ctl.who = peer
 
     def register(root):
         f = root / "team" / f"{peer}.json"
         old = control.read_json(f)
-        if old and old.get("instance") != inst:
+        now = {p.stem: control.read_json(p) for p in (root / "team").glob("*.json")}
+        if not name_free(peer, now, inst):
             raise ControlError(f"'{peer}' was just taken by another teammate; rerun with --peer-id")
         entry = {"peer": peer, "agent": agent, "instance": inst,
                  "joined": (old or {}).get("joined", time.time())}
@@ -440,7 +460,6 @@ def cmd_service(a):
 
 
 def cmd_doctor(a):
-    from roundtable.runner import AGENT_PRESETS
     cfg = config.load()
     problems = 0
 
@@ -476,8 +495,8 @@ def cmd_doctor(a):
               f"`roundtable start`; log: {config.log_path('runner')}")
         if reachable:
             check(f"'{r['peer_id']}' is on the team", r["peer_id"] in ctl.team(), "rerun `roundtable join`")
-        exe = (r.get("cmd") or " ".join(AGENT_PRESETS.get(r["agent"], ["?"]))).split()[0]
-        check(f"agent command '{exe}' found", shutil.which(exe.strip('"\'')) or Path(exe).exists(),
+        exe = agent_exe(r)
+        check(f"agent command '{exe}' found", shutil.which(exe) or Path(exe).exists(),
               f"install {r['agent']} and log in")
         wd = Path(r["repo_dir"])
         check(f"working copy {wd}", (wd / ".git").is_dir(), "rerun `roundtable join`")
