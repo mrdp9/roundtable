@@ -87,3 +87,60 @@ passphrase; approvals aren't tied to GitHub accounts). Add the commands, and tes
 Add lobby_test.py and lobby_cli_test.py to .github/workflows/test.yml.
 
 Verify: all five test scripts pass. If a command shows no progress for 5 minutes, stop it and investigate.
+
+---
+
+# Amendments after review (2026-12-26). Where these differ from the text above, THESE WIN.
+
+## A. Core changes (lobby.py, presence.py, plan.py)
+A1. Pins. `Lobby._update_pin(fn)`: under `control._file_lock(<home>/lobby-trust.json.lock)` re-read the entry, apply `fn(entry) -> new entry or None (no write)`,
+    write a uniquely named temp file, os.replace. `_pin()` reads under the same lock. Nothing else writes the file. Inside fn, `charter()` pins only if no charter is pinned
+    yet (else it compares); `active()` writes only if the pinned charter is unchanged and the version is higher. Lock order: clone lock, then trust lock, never the reverse.
+    Never hold the trust lock during git, ssh-keygen or a prompt. Test with two processes.
+A2. Join-code fingerprint. `expect(fp)` always stores the fingerprint, also when a charter is pinned. `charter()` checks a stored `expect` on every read and keeps it when pinning.
+    cmd_join calls `expect(fp)` then `charter()` before `register`, and fails on LobbyError. A join code whose `owner` field is present but malformed is an error, not None.
+    `create` stores its own key's fingerprint as `expect`. Update the lobby_test.py check that asserts the old no-op.
+A3. `trust(shown_hash)`: refuse if the charter digest differs after the pull; it sets the pin to that charter and its founder's fingerprint. `charter_unpinned()`: signature checked, pin ignored,
+    for the trust screen, which shows goal, founder, fingerprint and whether it differs from the pinned lobby or the join code.
+A4. Releasing. The heartbeat releases only after at least 3 successful refreshes in a row, each within ONLINE seconds of the previous one; a failure or a longer gap restarts the count.
+A5. `Presence.leave(peer, timeout=5)`: the timeout covers the lock wait and git together.
+A6. `claim` in lobby.py: when only waiting tasks remain, say so instead of "every task is taken".
+A7. If refresh() is False, `claim` treats named owners as online, and `status` shows "unknown (can't reach the repo)".
+A8. Plan display. Single-line fields (ids, titles, owners, files): newlines become spaces. Goal, requirement text, details, done, test, unclear, risks, not achievable: every line is prefixed with `  | `,
+    so plan text can't pose as Roundtable's own lines. Everything goes through plan.clean first.
+
+## B. Terminal and window (roundtable/window.py)
+B1. `can_ask()`: True if SSH_ASKPASS_REQUIRE == "force" and SSH_ASKPASS is set; else stdin, stdout and stderr are all ttys, ROUNDTABLE_NO_PROMPT is unset, and no variable in
+    runner.SESSION_ENV is set.
+B2. `in_window` module flag. `run_request(id, run)` (behind `lobby window <id>`): first removes ROUNDTABLE_NO_PROMPT, SSH_ASKPASS, SSH_ASKPASS_REQUIRE and every SESSION_ENV name from os.environ on
+    every system, sets the flag, reads and checks the request, deletes the file BEFORE running, prints the command, calls `run(args)`. It catches SystemExit, ControlError, OSError and KeyboardInterrupt,
+    shows the error, then waits for Enter, tolerating EOF. With the flag set a signing command never opens a window: if it can't ask, it exits 3.
+B3. Requests: created with O_EXCL and mode 0600. `open_window` deletes requests older than 1 hour; `run_request` refuses them. Content must be a list of strings with args[0] == "lobby" and args[1] in
+    start/own/accept/approve/trust. This does not defend against programs running as the same user; the screen shown before signing does the real work.
+B4. Windows: CREATE_NEW_CONSOLE plus CREATE_BREAKAWAY_FROM_JOB, retried without breakaway on OSError. Use getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10) so mocks work on Linux.
+    On Windows and macOS return False when SSH_CONNECTION is set.
+B5. If no window opens: KEEP the request file and print the `<python> -m roundtable --home H lobby window <id>` command, so no user text is in it. Unix: shlex.join. Windows: two labelled lines,
+    PowerShell (`& '<python>' ...`, single quotes doubled) and Command Prompt (list2cmdline). Say it works once, for one hour.
+B6. `--goal-file` is read before opening the window and passed on as `--goal`. Check signing.keygen_exe() before opening.
+B7. `typed(word, prompt)`: calls input() directly, only when can_ask(); EOF or anything else refuses. Never use cli.ask/confirm for confirmations. Tests pipe `yes\n` on stdin.
+
+## C. Background program and service
+C1. No signal handling in the runner and it never calls leave(). `roundtable stop` and `uninstall` call `Presence(url, home, "cli").leave(peer, timeout=5)` after service.stop, on every system, only if a
+    lobby exists; uninstall reads repo and peer before removing the config. `restart` doesn't leave. If this agent holds a task, `stop` prints: "NAME still holds T1: it returns to the board in about 15 minutes,
+    or now with `roundtable lobby release T1`".
+C2. The heartbeat uses its own Control clone, `default_home_clone(home, url, "lobby")`, created when lobby/charter.json first exists in the runner's clone (a plain exists() check). All its pulls, board reads
+    and releases use that clone, from one thread at a time. The main loop is unchanged.
+C3. Capability: pass the instance hash to Runner. Try from tick(), whether or not a lobby exists: if the local team entry has this instance and no capability, transact and re-check inside. On ControlError, log and
+    retry next tick. cmd_join and the runner add exactly `"lobby": CAPABILITY`, so `old == entry` keeps working.
+C4. `claim` first runs `Presence("cli").beat(me, "idle")` and refuses if that fails.
+
+## D. Honest output
+D1. `status` prints under the board, and `claim` after success: "Preview: Roundtable can't mark tasks finished or merge them yet. Tasks that wait for another task stay waiting, and a released task becomes free
+    again even if its work was done." The skill and README say the same.
+D2. Default owner name: me(cfg) if joined, else the cleaned OS user, checked with `_owner_name_ok`. When CODESPACES is set, `start` and `own` warn that rebuilding or deleting the Codespace loses the key, and advise
+    the founder to use their own computer.
+D3. `status` shows this computer's owner fingerprint and the pending requests with theirs. After `start`, the agent gets the new code from `roundtable invite`; if the lobby can't be read, `invite` prints the plain code with a warning.
+
+## E. Tests
+E1. Test 4: "after the lease, plus the 3-refresh rule". Kill with service._kill(running_pid). Test 5: fake_agent gains `sleep-N`.
+E2. New: two-process pins; forged lobby pinned before the code arrives is refused; trust refuses a changed charter; no second window from inside a window; restart keeps the pid file; no release after a gap.
