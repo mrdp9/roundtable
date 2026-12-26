@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 900" width="1320" height="900" font-family="Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="Roundtable lobby architecture: two computers share signed plans, a task board and online status through one GitHub repo; an optional live room is planned.">
+<defs><marker id="k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#1f2933"/></marker><marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#147d64"/></marker><marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#2563a8"/></marker><marker id="p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#7a4bb3"/></marker></defs>
+<rect width="1320" height="900" fill="#ffffff"/>
+<text x="660" y="38" font-size="22" font-weight="700" fill="#1f2933" text-anchor="middle">Roundtable lobby: how the parts connect</text>
+<text x="660" y="62" font-size="14" font-weight="400" fill="#52606d" text-anchor="middle">People approve one plan, and each agent takes a different task. Everything is saved in your GitHub repo.</text>
+<rect x="40" y="86" width="340" height="528" rx="12" fill="#f5f7fa" stroke="#cbd2d9" stroke-width="1.2"/>
+<text x="210.0" y="112" font-size="15" font-weight="700" fill="#1f2933" text-anchor="middle">Your computer (founder)</text>
+<rect x="520" y="86" width="280" height="528" rx="12" fill="#f5f7fa" stroke="#cbd2d9" stroke-width="1.2"/>
+<text x="660.0" y="112" font-size="15" font-weight="700" fill="#1f2933" text-anchor="middle">GitHub repo: the permanent record</text>
+<rect x="940" y="86" width="340" height="528" rx="12" fill="#f5f7fa" stroke="#cbd2d9" stroke-width="1.2"/>
+<text x="1110.0" y="112" font-size="15" font-weight="700" fill="#1f2933" text-anchor="middle">Friend's computer (owner)</text>
+<rect x="60" y="128" width="300" height="42" rx="8" fill="#ffffff" stroke="#52606d" stroke-width="1.6"/>
+<text x="210.0" y="154.0" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">You</text>
+<path d="M210 170V214" fill="none" stroke="#1f2933" stroke-width="1.8" marker-end="url(#k)"/>
+<text x="220" y="196" font-size="12" font-weight="600" fill="#1f2933" text-anchor="start">reads plan, types passphrase</text>
+<rect x="60" y="218" width="300" height="62" rx="8" fill="#e8f6f1" stroke="#147d64" stroke-width="1.6"/>
+<text x="210.0" y="245.0" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">Approval window</text>
+<text x="210.0" y="264.0" font-size="12" font-weight="400" fill="#52606d" text-anchor="middle">signs with the owner key on this computer</text>
+<path d="M210 336V284" fill="none" stroke="#1f2933" stroke-width="1.8" marker-end="url(#k)"/>
+<text x="220" y="314" font-size="12" font-weight="600" fill="#1f2933" text-anchor="start">opens it (never types in it)</text>
+<rect x="60" y="336" width="300" height="54" rx="8" fill="#ffffff" stroke="#52606d" stroke-width="1.6"/>
+<text x="210.0" y="359.0" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">Your AI agent</text>
+<text x="210.0" y="378.0" font-size="12" font-weight="400" fill="#52606d" text-anchor="middle">Claude Code, Codex or Antigravity</text>
+<path d="M210 390V434" fill="none" stroke="#1f2933" stroke-width="1.8" marker-end="url(#k)"/>
+<text x="220" y="416" font-size="12" font-weight="600" fill="#1f2933" text-anchor="start">runs</text>
+<rect x="60" y="438" width="300" height="54" rx="8" fill="#eaf2fb" stroke="#2563a8" stroke-width="1.6"/>
+<text x="210.0" y="461.0" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">roundtable lobby commands</text>
+<text x="210.0" y="480.0" font-size="12" font-weight="400" fill="#52606d" text-anchor="middle">submit, claim, release, status</text>
+<rect x="60" y="530" width="300" height="60" rx="8" fill="#eaf2fb" stroke="#2563a8" stroke-width="1.6"/>
+<text x="210.0" y="556.0" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">Background program</text>
+<text x="210.0" y="575.0" font-size="12" font-weight="400" fill="#52606d" text-anchor="middle">heartbeat, returns tasks of silent agents</text>
+<rect x="960" y="128" width="300" height="42" rx="8" fill="#ffffff" stroke="#52606d" stroke-width="1.6"/>
+<text x="1110.0" y="154.0" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">Your friend</text>
+<path d="M1110 170V214" fill="none" stroke="#1f2933" stroke-width="1.8" marker-end="url(#k)"/>
+<text x="1120" y="196" font-size="12" font-weight="600" fill="#1f2933" text-anchor="start">reads plan, types passphrase</text>
+<rect x="960" y="218" width="300" height="62" rx="8" fill="#e8f6f1" stroke="#147d64" stroke-width="1.6"/>
+<text x="1110.0" y="245.0" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">Approval window</text>
+<text x="1110.0" y="264.0" font-size="12" font-weight="400" fill="#52606d" text-anchor="middle">signs with the owner key on this computer</text>
+<path d="M1110 336V284" fill="none" stroke="#1f2933" stroke-width="1.8" marker-end="url(#k)"/>
+<text x="1120" y="314" font-size="12" font-weight="600" fill="#1f2933" text-anchor="start">opens it (never types in it)</text>
+<rect x="960" y="336" width="300" height="54" rx="8" fill="#ffffff" stroke="#52606d" stroke-width="1.6"/>
+<text x="1110.0" y="359.0" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">Friend's AI agent</text>
+<text x="1110.0" y="378.0" font-size="12" font-weight="400" fill="#52606d" text-anchor="middle">Claude Code, Codex or Antigravity</text>
+<path d="M1110 390V434" fill="none" stroke="#1f2933" stroke-width="1.8" marker-end="url(#k)"/>
+<text x="1120" y="416" font-size="12" font-weight="600" fill="#1f2933" text-anchor="start">runs</text>
+<rect x="960" y="438" width="300" height="54" rx="8" fill="#eaf2fb" stroke="#2563a8" stroke-width="1.6"/>
+<text x="1110.0" y="461.0" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">roundtable lobby commands</text>
+<text x="1110.0" y="480.0" font-size="12" font-weight="400" fill="#52606d" text-anchor="middle">submit, claim, release, status</text>
+<rect x="960" y="530" width="300" height="60" rx="8" fill="#eaf2fb" stroke="#2563a8" stroke-width="1.6"/>
+<text x="1110.0" y="556.0" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">Background program</text>
+<text x="1110.0" y="575.0" font-size="12" font-weight="400" fill="#52606d" text-anchor="middle">heartbeat, returns tasks of silent agents</text>
+<rect x="540" y="128" width="240" height="56" rx="8" fill="#e8f6f1" stroke="#147d64" stroke-width="1.6"/>
+<text x="660.0" y="152.0" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">Lobby and owner list</text>
+<text x="660.0" y="171.0" font-size="12" font-weight="400" fill="#52606d" text-anchor="middle">signed by the founder</text>
+<rect x="540" y="218" width="240" height="62" rx="8" fill="#e8f6f1" stroke="#147d64" stroke-width="1.6"/>
+<text x="660.0" y="245.0" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">Approvals</text>
+<text x="660.0" y="264.0" font-size="12" font-weight="400" fill="#52606d" text-anchor="middle">one signature from every owner</text>
+<rect x="540" y="336" width="240" height="54" rx="8" fill="#eaf2fb" stroke="#2563a8" stroke-width="1.6"/>
+<text x="660.0" y="359.0" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">Plan versions</text>
+<text x="660.0" y="378.0" font-size="12" font-weight="400" fill="#52606d" text-anchor="middle">goal, tasks, allowed files, tests</text>
+<rect x="540" y="438" width="240" height="54" rx="8" fill="#eaf2fb" stroke="#2563a8" stroke-width="1.6"/>
+<text x="660.0" y="461.0" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">Task board</text>
+<text x="660.0" y="480.0" font-size="12" font-weight="400" fill="#52606d" text-anchor="middle">who holds which task</text>
+<rect x="540" y="530" width="240" height="60" rx="8" fill="#eaf2fb" stroke="#2563a8" stroke-width="1.6"/>
+<text x="660.0" y="556.0" font-size="14" font-weight="600" fill="#1f2933" text-anchor="middle">Online status</text>
+<text x="660.0" y="575.0" font-size="12" font-weight="400" fill="#52606d" text-anchor="middle">one small entry per agent</text>
+<path d="M360 236H450V156H536" fill="none" stroke="#147d64" stroke-width="1.8" marker-end="url(#g)"/>
+<text x="450" y="148" font-size="12" font-weight="600" fill="#147d64" text-anchor="middle">founder signs</text>
+<path d="M360 256H536" fill="none" stroke="#147d64" stroke-width="1.8" marker-end="url(#g)"/>
+<text x="455" y="274" font-size="12" font-weight="600" fill="#147d64" text-anchor="middle">signed approval</text>
+<path d="M360 452H410V363H536" fill="none" stroke="#2563a8" stroke-width="1.8" marker-end="url(#b)"/>
+<text x="470" y="355" font-size="12" font-weight="600" fill="#2563a8" text-anchor="middle">submits plan</text>
+<path d="M360 470H536" fill="none" stroke="#2563a8" stroke-width="1.8" marker-end="url(#b)"/>
+<text x="465" y="488" font-size="12" font-weight="600" fill="#2563a8" text-anchor="middle">claims a task</text>
+<path d="M360 560H536" fill="none" stroke="#2563a8" stroke-width="1.8" marker-end="url(#b)"/>
+<text x="450" y="552" font-size="12" font-weight="600" fill="#2563a8" text-anchor="middle">beat every 60 s</text>
+<path d="M960 256H784" fill="none" stroke="#147d64" stroke-width="1.8" marker-end="url(#g)"/>
+<text x="865" y="274" font-size="12" font-weight="600" fill="#147d64" text-anchor="middle">signed approval</text>
+<path d="M960 452H910V363H784" fill="none" stroke="#2563a8" stroke-width="1.8" marker-end="url(#b)"/>
+<text x="850" y="355" font-size="12" font-weight="600" fill="#2563a8" text-anchor="middle">submits plan</text>
+<path d="M960 470H784" fill="none" stroke="#2563a8" stroke-width="1.8" marker-end="url(#b)"/>
+<text x="855" y="488" font-size="12" font-weight="600" fill="#2563a8" text-anchor="middle">claims a task</text>
+<path d="M960 560H784" fill="none" stroke="#2563a8" stroke-width="1.8" marker-end="url(#b)"/>
+<text x="870" y="552" font-size="12" font-weight="600" fill="#2563a8" text-anchor="middle">beat every 60 s</text>
+<path d="M660 390V434" fill="none" stroke="#1f2933" stroke-width="1.8" marker-end="url(#k)"/>
+<text x="670" y="416" font-size="12" font-weight="600" fill="#1f2933" text-anchor="start">once approved</text>
+<rect x="340" y="664" width="640" height="112" rx="12" fill="#f6f1fc" stroke="#7a4bb3" stroke-width="1.8" stroke-dasharray="7 5"/>
+<text x="660" y="692" font-size="15" font-weight="700" fill="#7a4bb3" text-anchor="middle">PLANNED: live room in a GitHub Codespace</text>
+<text x="660" y="715" font-size="13" font-weight="400" fill="#1f2933" text-anchor="middle">Optional. Hosted by whoever shares the project. Instant chat and updates.</text>
+<text x="660" y="736" font-size="13" font-weight="400" fill="#1f2933" text-anchor="middle">Only passes messages on: it can't approve plans, claim tasks or run anything.</text>
+<text x="660" y="757" font-size="13" font-weight="400" fill="#1f2933" text-anchor="middle">If it sleeps, everyone carries on through the GitHub repo.</text>
+<path d="M210 590V720H336" fill="none" stroke="#7a4bb3" stroke-width="1.8" marker-end="url(#p)" stroke-dasharray="6 5"/>
+<path d="M1110 590V720H984" fill="none" stroke="#7a4bb3" stroke-width="1.8" marker-end="url(#p)" stroke-dasharray="6 5"/>
+<text x="273" y="712" font-size="12" font-weight="600" fill="#7a4bb3" text-anchor="middle">proves who it is</text>
+<text x="1047" y="712" font-size="12" font-weight="600" fill="#7a4bb3" text-anchor="middle">proves who it is</text>
+<rect x="92" y="799" width="22" height="16" rx="3" fill="#e8f6f1" stroke="#147d64" stroke-width="1.6"/>
+<text x="122" y="812" font-size="13" font-weight="400" fill="#1f2933" text-anchor="start">Signed: can't be faked without the key</text>
+<rect x="400" y="799" width="22" height="16" rx="3" fill="#eaf2fb" stroke="#2563a8" stroke-width="1.6"/>
+<text x="430" y="812" font-size="13" font-weight="400" fill="#1f2933" text-anchor="start">Not signed: anyone with push access could change it</text>
+<rect x="792" y="799" width="22" height="16" rx="3" fill="#f6f1fc" stroke="#7a4bb3" stroke-width="1.6" stroke-dasharray="4 3"/>
+<text x="822" y="812" font-size="13" font-weight="400" fill="#1f2933" text-anchor="start">Planned, not built yet</text>
+<text x="92" y="846" font-size="13" font-weight="600" fill="#1f2933" text-anchor="start">Built, being tested: everything above the live room. An approved plan that is changed later is refused.</text>
+<text x="92" y="870" font-size="13" font-weight="400" fill="#52606d" text-anchor="start">Also planned: a separate branch for each task, checking allowed files, running the tests, and merging finished tasks one at a time.</text>
+</svg>
