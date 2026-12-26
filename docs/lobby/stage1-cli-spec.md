@@ -144,3 +144,25 @@ D3. `status` shows this computer's owner fingerprint and the pending requests wi
 ## E. Tests
 E1. Test 4: "after the lease, plus the 3-refresh rule". Kill with service._kill(running_pid). Test 5: fake_agent gains `sleep-N`.
 E2. New: two-process pins; forged lobby pinned before the code arrives is refused; trust refuses a changed charter; no second window from inside a window; restart keeps the pid file; no release after a gap.
+
+## F. Module interfaces (fixed: several people build against them at once)
+`roundtable/lobby_view.py`: pure text, no git, no colour, no printing. All untrusted text through plan.one_line / plan.quoted.
+- `PREVIEW`: the D1 text. `plan_view(n, plan, plan_hash, approved: set, owners: list) -> str`. `plan_changes(active_plan | None, new_plan) -> str`.
+- `task_text(task, waits: list, attempt: int | None = None) -> str`. `board_text(rows) -> str` (rows as Lobby.board returns them). `status_text(data) -> str`.
+- `data` (also the exact `status --json` object): `{"goal", "founder", "owners": [name], "owners_needed": int, "pending": [{"name", "fingerprint"}], "my_fingerprint": str|None,
+  "plan": {"active": n|None, "latest": n|None, "damaged": bool, "waiting_for": [name]}, "agents": [{"name", "state": "busy"|"online"|"idle"|"offline"|"unknown", "last_seen": seconds_ago|None}],
+  "board": rows, "reachable": bool}`
+
+`roundtable/lobby_tasks.py`: commands that need no passphrase. `open_lobby() -> (cfg, ctl, Lobby)` (via cli.team_control), `status_data(cfg, lob) -> dict`, `status_line(cfg, ctl) -> str | None`
+(for `roundtable status`; None without a lobby, never raises), `held_tasks(ctl, peer) -> list[str]`, and `cmd_submit(a)` a.file; `cmd_plan(a)` a.version, a.json; `cmd_status(a)` a.json; `cmd_claim(a)` a.task; `cmd_release(a)` a.task.
+
+`roundtable/lobby_cli.py`: `register(sub)` adds the `lobby` parser with every subcommand, plus the signing commands start, own, accept, approve, trust and the hidden `window`.
+
+`roundtable/heartbeat.py`: `class Heartbeat(peer, url, home, busy, has_lobby)`: busy() and has_lobby() are callables returning bool; `async run()` loops forever; `beat_once()` is one blocking round, for tests.
+`Runner.__init__` gains `instance: str | None = None` (the instance HASH) and `home: Path | None = None`; `cmd_runner_serve` passes both.
+
+`invite.encode(repo, owner=None)`, `invite.decode(code) -> repo`, `invite.owner_of(code) -> str | None` (ValueError if present but malformed).
+
+Core: `Lobby.charter_unpinned()`, `Lobby.trust(shown_hash)`, `Lobby.expect(fp)`, `lobby.agent_name_ok(name)`, `plan.one_line`, `plan.quoted`, `Presence.leave(peer, timeout=5)`,
+`Presence.last_seen(peer) -> float | None` (seconds since this computer last saw the beat change, None if never seen).
+Modules import `roundtable.cli` only inside functions, to avoid import cycles.
